@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 · UDP 数据报模型 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="从 UDP 数据报语义、端口、校验和、丢包乱序重复出发，理解 Unity Transport 为什么以及如何在 UDP 之上建立连接、握手、心跳与可靠流水线。附 UDP 交互实验台。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch1-udp">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="index.html#site-map">学习地图</a><span class="sep">/</span><span class="current">第 1 章 · UDP 数据报模型</span></nav>
+      <div class="page-kicker">第 1 章 · UDP 基础</div>
+      <h1>UDP 只负责“把数据报扔出去”，其余全靠上层</h1>
+      <p class="lead">UDP 保留消息边界，却不保证到达、顺序或去重。Unity Transport 的设计起点正是这条“尽力而为”的底线：先用 <code>ConnectionToken</code> 与握手在 UDP 之上建立逻辑连接，再把可靠性、保序、分片做成可按需挂载的 pipeline stage。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">第 1 章 / 共 13 页</span>
+        <span class="meta-pill">UDP 数据报</span>
+        <span class="meta-pill">端口与端点</span>
+        <span class="meta-pill">握手 / 心跳</span>
+        <span class="meta-pill mono">~12 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>UDP 是<strong>面向数据报</strong>的无连接传输协议：一次发送对应一次接收，保留消息边界，但网络层可能丢包、乱序、重复。Unity Transport 不把“可靠”塞进 UDP，而是在用户态用 <code>SimpleConnectionLayer</code> 维持连接状态，再用 <code>ReliableSequencedPipelineStage</code> 等可插拔 stage 为需要的数据流补齐 ACK、重传与排序——所以同一套底层 UDP 能同时服务不可靠低延迟数据和可靠有序数据。</p>
+      </div>
+
+      <h2 id="demo-udp">动手实验：UDP 数据报实验台</h2>
+      <p>下面模拟 6 个带序号的数据报从发送端出发。打开“丢包 / 乱序 / 重复”，观察接收端拿到的是怎样的到达序列与序号空洞——这里没有任何上层重传，丢了就是丢了。</p>
+      <div class="demo" data-demo="udp-lab"></div>
+      <p class="demo-note">实验对应源码基线：<span class="src-ref">Runtime/UDPNetworkInterface.cs L491-511</span> 负责调度接收，<span class="src-ref">Runtime/UDPNetworkInterface.cs L576-609</span> 通过 Baselib 创建真实 UDP socket。实验本身只模拟网络行为，不发送真实网络流量。</p>
+
+      <h2 id="what-udp-gives">UDP 到底给了什么，又没给什么</h2>
+      <p>先区分两件事：<strong>UDP 协议本身</strong>（RFC 768 定义的标准语义）与 <strong>Unity Transport 在 UDP 之上叠加的机制</strong>（源码可核对）。很多初学者把“连接”“心跳”“重传”误当成 UDP 自带能力，实际上在 UTP 里它们分别来自连接层和 pipeline。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>性质</th><th>UDP 原始语义</th><th>Unity Transport 的处理位置</th></tr></thead>
+          <tbody>
+            <tr><td><strong>消息边界</strong></td><td>一次 <code>send</code> 对应一次 <code>recv</code>，不会合并或拆分应用消息（受单个数据报上限约束）</td><td>底层一次收发一个数据报；需要分片时由 <code>FragmentationPipelineStage</code> 在应用层拆分与重组。</td></tr>
+            <tr><td><strong>连接状态</strong></td><td>无连接，只有地址与端口；没有握手、没有连接标识</td><td><code>SimpleConnectionLayer</code> 在握手时交换 8 字节 <code>ConnectionToken</code>，把远端地址绑定到逻辑连接。</td></tr>
+            <tr><td><strong>可靠性</strong></td><td>不保证到达；丢了不会通知发送方</td><td>可选 <code>ReliableSequencedPipelineStage</code>：ACK 掩码、超时重传、乱序缓存；<strong>不挂这个 stage 就没有可靠保证</strong>。</td></tr>
+            <tr><td><strong>顺序</strong></td><td>不保证按发送顺序到达，也可能重复</td><td>可靠 stage 按序列号交付并丢弃重复包；<code>UnreliableSequencedPipelineStage</code> 则只丢弃过期包、不重传。</td></tr>
+            <tr><td><strong>流量控制 / 拥塞控制</strong></td><td>没有内建机制</td><td>UTP 用固定窗口与重传计时器保证可靠性，但<strong>不等同于 TCP 的拥塞控制</strong>；发送队列满时 API 会返回队列错误。</td></tr>
+            <tr><td><strong>数据完整性</strong></td><td>UDP 校验和可检测部分传输错误（IPv4 下可关闭，IPv6 强制）</td><td>依赖操作系统 / Baselib；UTP 协议层另外校验协议头与序列号合法性，但不提供应用层加密（可选 TLS stage）。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout reasoning">
+        <p><strong>源码证据 · 为什么说 UDP 是“数据报”而不是“字节流”：</strong><code>UDPNetworkInterface</code> 的发送路径把队列里的每个 <code>PacketProcessor</code> 当作独立数据报提交给 <code>Baselib_RegisteredNetwork_Socket_UDP_ScheduleSend</code>（<span class="src-ref">Runtime/UDPNetworkInterface.cs L242-290</span>），接收路径则把每次 <code>Baselib</code> 收到的数据报追加进 <code>ReceiveQueue</code>（<span class="src-ref">Runtime/UDPNetworkInterface.cs L358-470</span>）。每个包单独带 <code>PacketMetadata</code> 与目标 <code>NetworkEndpoint</code>，而不是一条连续字节流。</p>
+        <p><strong>为什么还需要 <code>SimpleConnectionLayer</code>：</strong>UDP 层只认识“从哪个地址来、发到哪个地址去”。<code>SimpleConnectionLayer</code> 定义了固定头部 <code>k_HeaderSize = 1 + ConnectionToken.k_Length</code>（即 1 字节消息类型 + 8 字节连接令牌，<span class="src-ref">Runtime/Layers/SimpleConnectionLayer.cs L13-17</span>），用 <code>ConnectionRequest / ConnectionAccept</code> 握手，并用心跳与超时清理失效连接。后面的 <a href="ch4-loop.html">第 4.1 节</a> 会沿着 <code>TopLayer</code> 看清这套机制在每帧里的执行顺序。</p>
+      </div>
+
+      <h2 id="source-evidence">源码证据：固定连接头与逐包提交</h2>
+      <p>上面的表格不是泛泛而谈。在 v2.7.5 源码里，<code>SimpleConnectionLayer</code> 直接把协议常量写成编译期常量：消息头固定 <code>1 + ConnectionToken.k_Length</code> 字节，握手包再多 4 字节；消息类型用 <code>Data / Disconnect / Heartbeat / MtuCheck / MtuAck</code> 区分。也就是说，UDP 负载里的“连接语义”完全由这个用户态层解释（<span class="src-ref">Runtime/Layers/SimpleConnectionLayer.cs L13-42</span>）：</p>
+      <pre data-title="Runtime/Layers/SimpleConnectionLayer.cs L13-42（连接头尺寸与消息类型）"><code class="language-csharp">internal const byte k_ProtocolVersion = 1;
+internal const int k_HeaderSize = 1 + ConnectionToken.k_Length;
+internal const int k_HandshakeSize = 4 + k_HeaderSize;
+internal const uint k_ProtocolSignatureAndVersion = 0x00505455 | (k_ProtocolVersion &lt;&lt; 24); // Reversed for endianness
+private const int k_DeferredSendsQueueSize = 64;
+
+internal enum HandshakeType : byte
+{
+    ConnectionRequest = 1,
+    ConnectionAccept = 2,
+}
+
+internal enum MessageType : byte
+{
+    Data = 1,
+    Disconnect = 2,
+    Heartbeat = 3,
+    MtuCheck = 4,
+    MtuAck = 5,
+}</code></pre>
+      <p>而在接口层，<code>UDPNetworkInterface.FlushSendJob.ScheduleSendRequests</code> 遍历 <code>SendQueue</code>，对每个 <code>Length != 0</code> 的 <code>PacketProcessor</code> 单独设置 <code>payload.offset</code>、<code>payload.data</code> 与 <code>payload.size</code>，再调用一次 Baselib 注册端点与批量 <code>ScheduleSend</code>。每个数据报各自有偏移和长度，而不是所有包写进同一条字节流（<span class="src-ref">Runtime/UDPNetworkInterface.cs L247-275</span>）：</p>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L247-275（发送循环逐包构造请求）"><code class="language-csharp">for (int i = 0; i &lt; count; i++)
+{
+    var packetProcessor = SendQueue[i];
+    if (packetProcessor.Length == 0)
+        continue;
+
+    var request = GetRequest(SendQueue.GetPacketBufferIndex(i), ref SendBuffers, ref PacketBufferLayout);
+
+    request.payload.offset += (uint)packetProcessor.Offset;
+    request.payload.data += packetProcessor.Offset;
+    request.payload.size = (uint)packetProcessor.Length;
+
+    // Convert endpoint to baselib format.
+    var endpoint = *(Binding.Baselib_NetworkAddress*)request.remoteEndpoint.slice.data;
+    Binding.Baselib_RegisteredNetwork_Endpoint_Create(&amp;endpoint, request.remoteEndpoint.slice, &amp;error);
+    if (error.code != ErrorCode.Success)
+    {
+        Debug.LogError($"Couldn't create Baselib network endpoint: {GetBaselibErrorMessage(error)}");
+        packetProcessor.Drop();
+        continue;
+    }
+
+    requests.Add(request);
+    queueIndices.Add(i);
+}
+
+// Schedule all the send requests.
+var scheduledCount = (int)Binding.Baselib_RegisteredNetwork_Socket_UDP_ScheduleSend(
+    InternalState.Value.Socket, requestsPtr, (uint)requests.Length, &amp;error);</code></pre>
+      <div class="callout tip">
+        <p><strong>读法提示：</strong>看到 <code>Length == 0</code> 就 <code>continue</code> 了吗？这正是 <code>PacketProcessor.Drop()</code> 把长度置 0、把槽位留给队列末尾批量回收的约定（第 3.2 节会展开）。而第 4.3 节会继续拆解这些 Baselib 调用背后的队列与 socket 状态机。</p>
+      </div>
+
+      <h2 id="wire-format">一个 UDP 数据报里装了什么</h2>
+      <p>从网络线缆的角度看，IPv4 下的 UDP 数据报由 IP 头、8 字节 UDP 头与负载组成。UDP 头非常短：</p>
+      <div class="grid cols-4">
+        <div class="card"><span class="card-icon">16b</span><h3>源端口</h3><p>发送方端口，用于接收回包；客户端通常由操作系统临时分配。</p></div>
+        <div class="card"><span class="card-icon">16b</span><h3>目的端口</h3><p>服务器监听的端口，例如示例里的 <code>7777</code>。</p></div>
+        <div class="card"><span class="card-icon">16b</span><h3>长度</h3><p>UDP 头 + 负载的总字节数，最小 8；受 IP 层总长限制。</p></div>
+        <div class="card"><span class="card-icon">16b</span><h3>校验和</h3><p>覆盖伪首部、UDP 头与负载；只做差错检测，不纠错。</p></div>
+      </div>
+      <p>在 Unity Transport 中，应用写入的字节并不会直接裸奔到网络上：如果连接建立了，会先经过连接层的消息头；若选择了 pipeline，还会在头部加上 pipeline id 与各 stage 的协议头。因此“UDP 负载”实际上是 UTP 封装后的数据报：</p>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">UDP HEADER · 8 B</div><div class="fn-t">源端口 · 目的端口 · 长度 · 校验和</div><div class="fn-d">操作系统 / Baselib 负责填充</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">UTP CONNECTION HEADER</div><div class="fn-t">消息类型 + ConnectionToken</div><div class="fn-d"><code>SimpleConnectionLayer</code> 的 9 字节头（数据 / 心跳 / 断开等；握手包更大）</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">PIPELINE BYTE + STAGE HEADERS</div><div class="fn-t">pipelineId + 各 stage 头部</div><div class="fn-d">例如 Reliable 的 8 字节固定头 + ACK 掩码；不挂 pipeline 时就是 <code>0</code> 字节直通</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">PAYLOAD</div><div class="fn-t">应用写入的报文</div><div class="fn-d">由 <code>BeginSend</code> 写入 <code>DataStreamWriter</code> 的字节</div></div>
+        </div>
+        <div class="diagram-caption">图 1-1　一个 UTP 数据报的大致封装顺序。具体头部长度取决于是否建立连接、所用 pipeline 与 stage。</div>
+      </div>
+
+      <h2 id="endpoint">端口、地址与 NetworkEndpoint</h2>
+      <p>在 UTP 里，“地址 + 端口 + 地址族”被封装为 <code>NetworkEndpoint</code>。它必须能放进无托管内存、能被 Burst 代码直接读写，因此内部是一块固定 64 字节的原始地址容器，而不是 <code>System.Net.IPEndPoint</code> 对象。</p>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">0..59（60 B）</div><div class="fn-t">原始地址容器 <code>FixedList64Bytes&lt;byte&gt;</code></div><div class="fn-d">IPv4 用 4B、IPv6 用 16B、自定义地址最多 60B；第 60 字节存放地址族标记</div></div>
+          <div class="flow-arrow">+</div>
+          <div class="flow-node"><div class="fn-k">60..63（4 B）</div><div class="fn-t">端口与地址族字段</div><div class="fn-d"><code>Family</code> 通过偏移 <code>k_FamilyOffset = 60</code> 读写；端口由 <code>port0</code> / <code>port1</code> 两个字节组合</div></div>
+        </div>
+        <div class="diagram-caption">图 1-2　<code>NetworkEndpoint</code> 的 64 字节布局（详见 <a href="ch3-data.html">第 3.1 节</a>）。</div>
+      </div>
+      <p>几个常用预设端点：<code>NetworkEndpoint.AnyIpv4</code>（0.0.0.0，服务器监听所有网卡）、<code>NetworkEndpoint.LoopbackIpv4</code>（127.0.0.1，单机测试）、<code>AnyIpv6</code> 与 <code>LoopbackIpv6</code>（<span class="src-ref">Runtime/NetworkEndpoint.cs L254-282</span>）。创建端点后常用 <code>WithPort(7777)</code> 链式设置端口，例如官方示例客户端连接本机 <code>LoopbackIpv4.WithPort(7777)</code>。</p>
+      <div class="callout tip">
+        <p>用 <code>code</code> 写示例时注意区分：<code>NetworkEndpoint.AnyIpv4</code> 适合服务器绑定所有网卡；<code>LoopbackIpv4</code> 只接受本机回环连接。若你把服务器绑在回环地址却让另一台机器连接，会得到连接超时，而不是代码错误。</p>
+      </div>
+
+      <h2 id="why-utp">既然 UDP 这么“不可靠”，UTP 为什么还选它</h2>
+      <p>因为“不可靠”在实时游戏与多人同步里并不总是缺点。UDP 没有内核态的连接建立、重传队列与队头阻塞：延迟敏感的位置快照可以容忍偶尔丢包，而关键事件、聊天或资源分片可以走可靠流水线。选择权从协议栈移到了应用层。</p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">A</span>
+          <h3>自己掌控重传与排序</h3>
+          <p>可靠与否由 pipeline 决定：同一条连接上可以同时存在多条 pipeline，各走各的 stage 链。丢包时只阻塞相关的那条可靠流，不拖累所有数据。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">B</span>
+          <h3>避免 TCP 队头阻塞</h3>
+          <p>TCP 保证字节流严格有序：前一个分段丢了，后面的字节即使到达也要在内核缓冲区等。UDP 数据报各自独立，上层可以选择丢弃旧快照或缓存乱序包。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">C</span>
+          <h3>面向数据报的包模型</h3>
+          <p>每个包有明确边界，适合按帧同步、按消息发送。UTP 的 <code>PacketsQueue</code> 与 <code>PacketProcessor</code> 直接把“一包”作为内存与 API 的基本单位。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">D</span>
+          <h3>可在用户态模拟与调试</h3>
+          <p>因为协议逻辑都在 <code>NetworkPipelineStage</code> 里，可以插入 <code>SimulatorPipelineStage</code> 人为制造延迟、抖动与丢包，也可以自写 stage 做统计或加密标记。</p>
+        </div>
+      </div>
+      <div class="callout warn">
+        <p><strong>注意：</strong>“选了 UDP 就一定低延迟”是误解。UTP 的内置可靠 stage 依然会因丢包重传、窗口阻塞产生等待；而不可靠数据仍可能因为发送队列满、Socket 错误或平台限制被丢弃。选型要基于每条数据流的语义，而不是协议名字。</p>
+      </div>
+
+      <h2 id="handshake">UTP 怎样在 UDP 上“假装”有连接</h2>
+      <p>UTP 的逻辑连接不是内核连接。客户端调用 <code>Connect(endpoint)</code> 后，驱动并不会立刻让 <code>IsCreated</code> 代表“已连上”，而是把连接放入连接列表并向服务端发送握手请求；服务端调用 <code>Accept()</code> 收到连接后，双方完成握手，连接状态才变为 <code>Connected</code>，随后应用才能收到 <code>NetworkEvent.Type.Connect</code>。</p>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">1 · 客户端 Connect</div><div class="fn-t">分配连接槽位与随机 ConnectionToken</div><div class="fn-d">驱动创建连接记录并在后续 Update 中发送握手请求</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">2 · 握手往返</div><div class="fn-t">ConnectionRequest ⇄ ConnectionAccept</div><div class="fn-d"><code>SimpleConnectionLayer</code> 校验协议魔数、版本、令牌与端点；具体状态机见源码 L280 起</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">3 · 连接建立</div><div class="fn-t">事件队列发出 Connect</div><div class="fn-d">应用通过 <code>PopEvent</code> 得到 <code>Connect</code>；<code>ConnectionList</code> 状态转为 <code>Connected</code></div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">4 · 保活 / 断开</div><div class="fn-t">心跳与超时</div><div class="fn-d">默认心跳 <code>500 ms</code>、断开超时 <code>30000 ms</code>；<code>SimpleConnectionLayer</code> 在 <code>ProcessConnected</code> 中检查超时（L391、L398）</div></div>
+        </div>
+        <div class="diagram-caption">图 1-3　逻辑连接的生命周期。参数默认值来自 <span class="src-ref">Runtime/NetworkParams.cs L31-86</span>。</div>
+      </div>
+      <p>连接标识不等于 IP 地址：同一个客户端进程重启后可能换了源端口，或者 NAT 映射发生变化；而一个服务器端口会同时收到大量来源不同的 UDP 包。UTP 用 8 字节的 <code>ConnectionToken</code>（<span class="src-ref">Runtime/ConnectionToken.cs L7-12</span>）作为连接“cookie”，让接收方能在数据报到达时查表定位到属于哪条连接。后续 <a href="ch3-data.html">第 3.1 节</a> 会解释为什么表里的连接槽位还带有版本号。</p>
+
+      <h2 id="case-udp-lab">实验解读：三种“坏事情”叠加时会发生什么</h2>
+      <ul>
+        <li><strong>丢包：</strong>发送序号不连续，接收端只看到空洞，且 UDP 不会通知发送方。若这是可靠流，发送方必须等重传计时器到期后重发。</li>
+        <li><strong>乱序：</strong>序号大的包可能先到。若应用直接按到达顺序处理，就会看到顺序错乱；可靠 stage 会把超前包缓存，直到空洞被填上再连续交付。</li>
+        <li><strong>重复：</strong>同一个序号到达多次。没有去重时应用可能重复扣血、重复生成物体；可靠 stage 通过已交付序号与 ACK 状态丢弃已接收的重复包。</li>
+        <li><strong>重复被 UDP 保留的边界：</strong>实验里的每个包都是独立单元，不存在“两个包粘在一起”。这正是数据报模型与字节流最大的差异。</li>
+      </ul>
+      <div class="callout reasoning">
+        <p><strong>带着问题继续读：</strong>UDP 丢了一个包以后，UTP 到底怎么知道“对方收到了哪些包、没收到哪些包”？它并没有让 UDP 变可靠，而是在包头里塞了一个 <strong>ACK 掩码</strong>：用 1 个最新确认号 + 若干位图位，一次性告诉对方最近 32 个包的接收情况。完整机制见 <a href="ch4-reliable.html">第 4.2 节 ReliableSequenced 协议实现</a>。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>第 1 章小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>关于 UDP 的原始语义，下面哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>保证数据按发送顺序到达，但可能重复</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>保留消息边界，但不保证到达、顺序或去重</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>按字节流交付，因此应用必须自己切分消息</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>内建拥塞控制，所以不会丢包</button>
+          </div>
+          <div class="quiz-explain" hidden>UDP 是面向数据报的：一次发送对应一次接收，保留边界；它不保证到达、顺序、去重，也没有拥塞控制。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>在 Unity Transport 中，一条连接默认就具备“可靠有序”的保证吗？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>是，UDP 层内部会自动确认重传</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>否，需要创建并使用带可靠 stage 的 pipeline</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>是，只要调用过 <code>Listen()</code> 就可靠</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>否，而且 UTP 无法实现可靠传输</button>
+          </div>
+          <div class="quiz-explain" hidden>UDP 本身不提供可靠性；UTP 把可靠性放在可选的 <code>ReliableSequencedPipelineStage</code> 中，只有创建并选用对应 pipeline 的数据才获得 ACK、重传和按序交付。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span><code>NetworkEndpoint.AnyIpv4.WithPort(7777)</code> 通常用于什么场景？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>客户端绑定固定回环地址，以便跨机器连接</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>服务器绑定所有 IPv4 网卡的 7777 端口</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>把 UDP 自动升级为 TCP</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>指定 IPv6 回环地址</button>
+          </div>
+          <div class="quiz-explain" hidden><code>AnyIpv4</code> 对应 0.0.0.0，表示监听本机所有 IPv4 网卡；<code>LoopbackIpv4</code>（127.0.0.1）才只接受本机连接。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span><code>SimpleConnectionLayer</code> 的固定消息头 <code>k_HeaderSize = 1 + ConnectionToken.k_Length</code> 中，那 1 个字节与 8 个字节分别是什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>1 字节 UDP 校验和 + 8 字节应用 payload</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>1 字节 <code>MessageType</code>（Data/Disconnect/Heartbeat 等）+ 8 字节 <code>ConnectionToken</code>，用于把数据报归属到连接</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>1 字节 IPv4 TTL + 8 字节服务器端口</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>1 字节 pipeline 数量 + 8 字节 ACK 掩码</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">Runtime/Layers/SimpleConnectionLayer.cs L13-42</span>：<code>k_HeaderSize = 1 + ConnectionToken.k_Length</code>，<code>MessageType : byte</code> 区分数据、断开、心跳、MTU 检查/确认，<code>ConnectionToken</code> 在接收端用于查表定位连接；pipeline id 与 ACK 掩码属于更上层的 pipeline 封装，不在连接层这个 9 字节头里。</div>
+        </div>
+      </div>
+
+      <div class="callout tip">
+        <p><strong>下一站：</strong>已经知道 UDP 缺什么，接下来看 <code>NetworkDriver</code> 对外暴露了什么，以及它内部的 <code>NetworkStack</code> 如何把接口、TLS、Relay、模拟器与 TopLayer 组装成一条完整的收发链。</p>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="index.html"><span class="pg-dir">← 上一页</span><span class="pg-title">首页 · 学习地图与部署信息</span></a>
+      <a class="next" href="ch2-overview.html"><span class="pg-dir">下一章 →</span><span class="pg-title">第 2 章 · NetworkDriver 与 NetworkStack</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

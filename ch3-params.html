@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.3 NetworkSettings 与参数 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="NetworkSettings 如何用类型哈希与字节缓冲保存无装箱参数、AddRawParameterStruct 的校验与覆盖规则、NetworkConfigParameter 默认值、以及 Reliable / Fragmentation / Simulator 的参数配置。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch3-params">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch3-queues.html">3.2 PacketsQueue 与内存布局</a><span class="sep">/</span><span class="current">3.3 NetworkSettings 与参数</span></nav>
+      <div class="page-kicker">第 3 章 · 数据结构与内存</div>
+      <h1>NetworkSettings：用类型哈希做键的非托管参数袋</h1>
+      <p class="lead">驱动、接口、pipeline stage 与模拟器的行为都由一组 <code>INetworkParameter</code> 结构体控制。UTP 没有用反射或对象字典保存它们，而是把每个参数结构体按“类型哈希 → 偏移与长度”登记进一张 <code>NativeParallelHashMap</code>，再把原始字节顺序追加进一段 <code>NativeList&lt;byte&gt;</code>。读取时按值拷贝出来，全程无装箱、无托管分配。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">3.3 / 5.1 内容页</span>
+        <span class="meta-pill">NetworkSettings</span>
+        <span class="meta-pill">INetworkParameter</span>
+        <span class="meta-pill">NetworkConfigParameter</span>
+        <span class="meta-pill mono">~13 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong><code>NetworkSettings</code> 内部只有四样东西：<code>NativeParallelHashMap&lt;long, ParameterSlice&gt; m_ParameterOffsets</code>、<code>NativeList&lt;byte&gt; m_Parameters</code>、<code>m_Initialized</code> 与 <code>m_ReadOnly</code>。每种参数类型最多存一份，重复添加会<strong>覆盖旧值</strong>（<span class="src-ref">Runtime/NetworkSettings.cs L109-152</span>）。校验发生在添加参数时：编辑器下抛 <code>ArgumentException</code>，发布版只打错误日志却仍会写入。所有扩展方法（<code>WithNetworkConfigParameters</code>、<code>WithReliableStageParameters</code> 等）只是构造参数结构体再调 <code>AddRawParameterStruct</code> 的薄封装，真正的缺省值由各 stage / 驱动的 <code>TryGet</code> 回退提供。</p>
+      </div>
+
+      <h2 id="container">参数容器：一张哈希表 + 一段字节缓冲</h2>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">01</span>
+          <h3>只有值，没有对象</h3>
+          <p>每个参数都是 <code>unmanaged</code> 结构体，例如 <code>NetworkConfigParameter</code>、<code>ReliableUtility.Parameters</code>。添加时通过 <code>UnsafeUtility.SizeOf&lt;T&gt;()</code> 得到大小，直接指针拷贝进字节缓冲。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">02</span>
+          <h3>类型即身份</h3>
+          <p>键不是字符串，而是 <code>BurstRuntime.GetHashCode64&lt;T&gt;()</code>。调用方按类型读写，因此不需要注册表；同一个结构体类型只能有一份值。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">03</span>
+          <h3>惰性初始化</h3>
+          <p>用 <code>default(NetworkSettings)</code> 时，首次访问会以 <code>Allocator.Temp</code> 懒分配两个容器；也可以显式传入 <code>Allocator.Persistent</code>。释放后所有访问都会报错。</p>
+        </div>
+      </div>
+
+      <pre data-title="Runtime/NetworkSettings.cs L13-30、L121-152（核心逻辑）"><code class="language-csharp">public struct NetworkSettings : IDisposable
+{
+    private struct ParameterSlice { public int Offset; public int Size; }
+
+    private NativeParallelHashMap&lt;long, ParameterSlice&gt; m_ParameterOffsets;
+    private NativeList&lt;byte&gt; m_Parameters;
+    private byte m_Initialized;
+    private byte m_ReadOnly;
+
+    public unsafe void AddRawParameterStruct&lt;T&gt;(ref T parameter) where T : unmanaged, INetworkParameter
+    {
+        if (!EnsureInitializedOrError()) return;
+        if (m_ReadOnly != 0)
+        {
+            Debug.LogError("NetworkSettings structure is read-only, modifications are not allowed.");
+            return;
+        }
+
+        ValidateParameterOrError(ref parameter);           // 调用 parameter.Validate()
+
+        var typeHash = BurstRuntime.GetHashCode64&lt;T&gt;();
+        var parameterSlice = new ParameterSlice
+        {
+            Offset = m_Parameters.Length,
+            Size = UnsafeUtility.SizeOf&lt;T&gt;(),
+        };
+
+        if (m_ParameterOffsets.TryAdd(typeHash, parameterSlice))
+            m_Parameters.Resize(m_Parameters.Length + parameterSlice.Size, NativeArrayOptions.UninitializedMemory);
+        else
+            parameterSlice = m_ParameterOffsets[typeHash];  // 同类型：复用旧槽位，覆盖写入
+
+        var valuePtr = (T*)((byte*)m_Parameters.GetUnsafePtr&lt;byte&gt;() + parameterSlice.Offset);
+        *valuePtr = parameter;
+    }
+}</code></pre>
+
+      <p>因为 <code>TryAdd</code> 失败时直接取回旧的 <code>ParameterSlice</code> 再写入 <code>*valuePtr = parameter</code>，所以参数缓冲里不会为同一类型产生第二份副本，也不会回收被覆盖的旧字节——只是原地改写。这种“类型哈希键 + 线性缓冲区”的结构让 <code>NetworkSettings</code> 可以放进 Job、按值传给 Burst 代码，同时避开了字典的托管对象开销。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>行为</th><th>源码位置</th><th>细节与注意点</th></tr></thead>
+          <tbody>
+            <tr><td>惰性初始化</td><td><span class="src-ref">NetworkSettings.cs L32-51</span></td><td><code>EnsureInitializedOrError</code> 在 <code>m_Initialized == 0</code> 时用 <code>Allocator.Temp</code> 建容器；已释放时编辑器抛 <code>ObjectDisposedException</code>，发布版打错误并返回 <code>false</code>。</td></tr>
+            <tr><td>显式分配器构造</td><td><span class="src-ref">NetworkSettings.cs L58-64</span></td><td><code>new NetworkSettings(Allocator.Persistent)</code> 立即创建容器，适合跨帧保存；默认构造则依赖 <code>Temp</code>。</td></tr>
+            <tr><td>拷贝构造</td><td><span class="src-ref">NetworkSettings.cs L66-85</span></td><td>驱动 <code>Create</code> 用内部拷贝构造把 settings 深拷贝进自己的持久存储（<span class="src-ref">NetworkDriver.cs L533</span>），创建后修改外部 settings 不会影响已创建的驱动。</td></tr>
+            <tr><td>只读视图</td><td><span class="src-ref">NetworkSettings.cs L102-107</span></td><td><code>AsReadOnly()</code> 返回 <code>m_ReadOnly = 1</code> 的浅拷贝；此后对它的任何 <code>AddRawParameterStruct</code> 只会打印 <em>“NetworkSettings structure is read-only, modifications are not allowed.”</em>。</td></tr>
+            <tr><td>校验时机</td><td><span class="src-ref">NetworkSettings.cs L183-193</span></td><td><code>ValidateParameterOrError</code> 调用 <code>parameter.Validate()</code>。编辑器（开启 Collections Checks）抛 <code>ArgumentException("The provided network parameter (...) is not valid")</code>；发布版只 <code>Debug.LogError</code>，参数仍被加入。</td></tr>
+            <tr><td>读取</td><td><span class="src-ref">NetworkSettings.cs L158-181</span></td><td><code>TryGet&lt;T&gt;</code> 找不到时返回 <code>false</code> 且 <code>parameter = default</code>。编辑器下还会检查存储大小是否等于 <code>SizeOf&lt;T&gt;()</code>、切片是否越界，不符则抛异常。</td></tr>
+            <tr><td>释放</td><td><span class="src-ref">NetworkSettings.cs L88-98</span></td><td><code>Dispose()</code> 释放两个 Native 容器；<code>IsCreated</code> 对从未初始化的默认值返回 <code>true</code>，已释放后返回 <code>false</code>（L30）。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="inetworkparameter">INetworkParameter：自定义参数的唯一契约</h2>
+      <p>接口本身只有一个方法（<span class="src-ref">Runtime/NetworkParams.cs L13-21</span>）：</p>
+      <pre data-title="Runtime/NetworkParams.cs L13-21 与扩展方法模式"><code class="language-csharp">public interface INetworkParameter
+{
+    bool Validate();
+}
+
+// 约定：每个参数配一个扩展方法，返回 ref settings，便于链式调用
+public struct MarkerParameter : INetworkParameter
+{
+    public int MarkerBytes;      // 参数内容必须是 unmanaged 字段
+
+    public bool Validate()
+    {
+        if (MarkerBytes &lt;= 0 || MarkerBytes &gt; 32)
+        {
+            Debug.LogError("MarkerBytes must be within 1..32.");
+            return false;
+        }
+        return true;
+    }
+}
+
+public static class MarkerParameterExtensions
+{
+    public static ref NetworkSettings WithMarkerParameters(
+        ref this NetworkSettings settings, int markerBytes = 4)
+    {
+        var p = new MarkerParameter { MarkerBytes = markerBytes };
+        settings.AddRawParameterStruct(ref p);
+        return ref settings;
+    }
+
+    public static MarkerParameter GetMarkerParameters(ref this NetworkSettings settings)
+    {
+        if (!settings.TryGet&lt;MarkerParameter&gt;(out var p))
+            p.MarkerBytes = 4;   // 缺省值由读取方负责
+        return p;
+    }
+}</code></pre>
+      <p>注意 <code>INetworkParameter</code> 没有泛型约束 <code>unmanaged</code>（接口本身无法加），<code>unmanaged</code> 约束在 <code>AddRawParameterStruct&lt;T&gt;</code> 与 <code>TryGet&lt;T&gt;</code> 的方法签名上。因此自定义参数只允许包含非托管字段，也不能带引用类型字段。</p>
+
+      <h2 id="config">NetworkConfigParameter：默认值与校验规则</h2>
+      <p>不添加 <code>NetworkConfigParameter</code> 时，<code>GetNetworkConfigParameters</code> 会返回以下默认值（<span class="src-ref">Runtime/NetworkParams.cs L436-458</span>，常量定义在 <code>NetworkParameterConstants</code> L27-90）：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>字段</th><th>默认值</th><th>含义</th><th>Validate 约束（<span class="src-ref">NetworkParams.cs L208-273</span>）</th></tr></thead>
+          <tbody>
+            <tr><td><code>connectTimeoutMS</code></td><td><code>1000</code></td><td>两次连接尝试的间隔（毫秒）</td><td>≥ 0</td></tr>
+            <tr><td><code>maxConnectAttempts</code></td><td><code>60</code></td><td>连接尝试次数上限，耗尽后收到 Disconnect</td><td>≥ 0</td></tr>
+            <tr><td><code>disconnectTimeoutMS</code></td><td><code>30000</code></td><td>多久没收到对端消息则断开；<code>0</code> 关闭超时</td><td>≥ 0</td></tr>
+            <tr><td><code>heartbeatTimeoutMS</code></td><td><code>500</code></td><td>静默超过此值则发心跳保活；<code>0</code> 关闭</td><td>≥ 0</td></tr>
+            <tr><td><code>reconnectionTimeoutMS</code></td><td><code>2000</code></td><td>尝试重建连接（漫游）；<code>0</code> 关闭</td><td>≥ 0</td></tr>
+            <tr><td><code>maxFrameTimeMS</code></td><td><code>0</code></td><td>单次更新最多推进多少超时时间，<code>0</code> 不限制</td><td>≥ 0</td></tr>
+            <tr><td><code>fixedFrameTimeMS</code></td><td><code>0</code></td><td>固定每帧时间步（测试用），<code>0</code> 使用真实时钟</td><td>≥ 0</td></tr>
+            <tr><td><code>receiveQueueCapacity</code></td><td><code>512</code></td><td>接收队列容量（包数），所有连接共享</td><td>&gt; 0</td></tr>
+            <tr><td><code>sendQueueCapacity</code></td><td><code>512</code></td><td>发送队列容量（包数），所有连接共享</td><td>&gt; 0</td></tr>
+            <tr><td><code>maxMessageSize</code></td><td><code>1400</code></td><td>含 pipeline 头在内的单包上限；上限 <code>AbsoluteMaxMessageSize = 1472</code>（<code>1500 - 20 - 8</code>）</td><td><code>(0, 1472]</code>；合法但低于 548 时会额外 <code>LogWarning</code>“548 should be safe in all circumstances.”</td></tr>
+            <tr><td><code>performPathMtuDiscovery</code></td><td><code>false</code>（未安装测试包时）</td><td>是否在握手阶段做一次路径 MTU 探测；发现值更小则降低该连接的 MTU，但永不超过 <code>maxMessageSize</code></td><td>无校验；开启测试包（<code>UNITY_TRANSPORT_TESTS_INSTALLED</code>）时默认为 <code>true</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <p><strong>两个容易误用的重载：</strong><code>WithNetworkConfigParameters</code> 有一个不含 <code>maxMessageSize</code> 参数的兼容重载（<span class="src-ref">NetworkParams.cs L397-429</span>），它固定把 <code>maxMessageSize</code> 设为默认的 1400。如果你显式使用该重载，不可能调大或调小单包上限；请使用带 <code>maxMessageSize</code> 形参的完整版本（L356-393）。另外 <code>receiveQueueCapacity / sendQueueCapacity</code> 是<strong>每帧所有连接共享</strong>的队列容量，源码注释给出的估算约为每单位容量 1400 字节内存，服务器应比客户端设得更高（L161-181）。</p>
+      </div>
+
+      <h2 id="code">把参数组合起来创建驱动</h2>
+      <p>所有 <code>With...Parameters</code> 扩展方法都只在 <code>NetworkSettings</code> 上写一份结构体。下面的示例一次性配置基础参数、可靠层窗口、分片容量与逐 pipeline 模拟器，再用 settings 创建默认 UDP 驱动：</p>
+      <pre data-title="配置 NetworkSettings 并创建驱动"><code class="language-csharp">using Unity.Collections;
+using Unity.Networking.Transport;
+using Unity.Networking.Transport.Utilities;
+
+var settings = new NetworkSettings(Allocator.Temp);
+
+settings.WithNetworkConfigParameters(
+    connectTimeoutMS: 500,
+    maxConnectAttempts: 20,
+    disconnectTimeoutMS: 15000,
+    heartbeatTimeoutMS: 400,
+    receiveQueueCapacity: 1024,   // 服务器可调大；所有连接共享
+    sendQueueCapacity: 1024,
+    maxMessageSize: 1400);        // 含 pipeline 头部；上限 1472
+
+settings.WithReliableStageParameters(
+    windowSize: 64,               // 默认 32；最大 2040；&gt;64 须为 8 的倍数
+    minimumResendTime: 64,        // 默认 64ms
+    maximumResendTime: 200);      // 默认 200ms
+
+settings.WithFragmentationStageParameters(
+    payloadCapacity: 4096);       // 默认 4 KiB，可承载的最大分片前 payload
+
+settings.WithSimulatorStageParameters(
+    maxPacketCount: 64,           // 模拟器最多同时延迟多少包
+    maxPacketSize: 1472,
+    mode: ApplyMode.AllPackets,
+    packetDelayMs: 30,
+    packetJitterMs: 10,
+    packetDropPercentage: 2,
+    randomSeed: 12345);
+
+var driver = NetworkDriver.Create(settings);   // 深拷贝进驱动的持久存储
+settings.Dispose();                            // 外部 settings 可立即释放
+
+// 之后按顺序创建使用对应参数的 pipeline（必须在 Bind / Connect 之前）
+var reliable = driver.CreatePipeline(typeof(ReliableSequencedPipelineStage));
+var fragmentedReliable = driver.CreatePipeline(
+    typeof(FragmentationPipelineStage),
+    typeof(ReliableSequencedPipelineStage),
+    typeof(SimulatorPipelineStage));
+Debug.Log($"Reliable max header: {driver.MaxHeaderSize(reliable)} bytes");</code></pre>
+      <p>扩展方法返回 <code>ref NetworkSettings</code>，所以也可以链式写在同一表达式里；上例为了便于加注释拆成了独立语句。<code>NetworkDriver.Create(settings)</code> 内部会复制一份 settings 并立即把它交给 <code>NetworkStack.InitializeForSettings</code> 与 <code>NetworkPipelineProcessor</code> 读取（<span class="src-ref">Runtime/NetworkDriver.cs L533-553</span>），之后除了运行期可写的窗口参数外，大部分配置已经固化。</p>
+
+      <h2 id="stage-params">三类 pipeline 参数：可靠、分片、模拟</h2>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3><code>ReliableUtility.Parameters</code></h3>
+          <p>字段：<code>WindowSize</code>、<code>MinimumResendTime</code>、<code>MaximumResendTime</code>。默认 32 / 64 / 200（<span class="src-ref">ReliableUtility.cs L13、L171、L181</span>）。<code>WindowSize</code> 合法范围 <code>0..2040</code>；<code>StaticInitialize</code> 会执行 <code>(WindowSize + 7) &amp; ~7</code> 向上取整到 8 的倍数（<span class="src-ref">ReliableSequencedPipelineStage.cs L37-52</span>）。窗口越大，ACK 掩码头部越长、每连接状态越大。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">F</span>
+          <h3><code>FragmentationUtility.Parameters</code></h3>
+          <p>字段：<code>PayloadCapacity</code>，默认 <code>4 * 1024 = 4096</code>（<span class="src-ref">FragmentationUtility.cs L59</span>），由 <code>FragmentationPipelineStage.InitializeConnection</code> 从 settings 读取并写入共享上下文（<span class="src-ref">FragmentationPipelineStage.cs L213</span>）。超过该容量的消息会被分片；单条消息超过上限时发送返回 <code>NetworkPacketOverflow</code>（<span class="src-ref">FragmentationUtility.cs L14-19</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">S</span>
+          <h3><code>SimulatorUtility.Parameters</code></h3>
+          <p>逐 pipeline 模拟器：<code>MaxPacketCount</code>、<code>MaxPacketSize</code>、<code>RandomSeed</code>、<code>Mode</code>（<code>ApplyMode</code> 枚举）、<code>PacketDelayMs</code>、<code>PacketJitterMs</code>、<code>PacketDropInterval</code>、<code>PacketDropPercentage</code>、<code>PacketDuplicationPercentage</code>、<code>FuzzFactor</code>、<code>FuzzOffset</code>（<span class="src-ref">SimulatorUtility.cs L165-248</span>）。<code>Validate() =&gt; true</code>，字段语义均在源码注释中。</p>
+        </div>
+      </div>
+
+      <pre data-title="Runtime/Pipelines/ReliableUtility.cs L305-334：Parameters.Validate"><code class="language-csharp">public bool Validate()
+{
+    var valid = true;
+    if (WindowSize &lt; 0 || WindowSize &gt; MaxWindowSize) { valid = false; Debug.LogError(...); }
+    if (MinimumResendTime &lt;= 0)                         { valid = false; Debug.LogError(...); }
+    if (MaximumResendTime &lt;= 0)                         { valid = false; Debug.LogError(...); }
+    if (MaximumResendTime &lt;= MinimumResendTime)         { valid = false; Debug.LogError(...); }
+    return valid;
+}</code></pre>
+
+      <p>模拟器有两套完全不同的入口，别混用：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>对比项</th><th><code>SimulatorPipelineStage</code>（逐 pipeline）</th><th><code>NetworkSimulatorParameter</code>（全局 <code>SimulatorLayer</code>）</th></tr></thead>
+          <tbody>
+            <tr><td>配置方式</td><td><code>settings.WithSimulatorStageParameters(...)</code></td><td><code>settings.WithNetworkSimulatorParameters(...)</code></td></tr>
+            <tr><td>源码位置</td><td><span class="src-ref">Runtime/Pipelines/SimulatorUtility.cs L60-137、L165-248</span></td><td><span class="src-ref">Runtime/Layers/SimulatorLayer.cs L280-368</span></td></tr>
+            <tr><td>作用范围</td><td>仅作用于创建时包含它的那条 pipeline</td><td>在 <code>NetworkStack</code> 中作为独立一层插入，影响整个接口的包</td></tr>
+            <tr><td>可模拟的故障</td><td>延迟、抖动、固定间隔丢包、百分比丢包、重复、按位翻转 Fuzz</td><td><code>ReceivePacketLossPercent</code>、<code>SendPacketLossPercent</code>、<code>SendDelayMS</code>、<code>SendJitterMS</code>、<code>SendDuplicatePercent</code>、<code>ReceiveMtu</code>（百分比字段限制 0–100）</td></tr>
+            <tr><td>运行期修改</td><td>改 <code>MaxPacketCount</code> 或 <code>MaxPacketSize</code> 会被拒绝并打 <code>LogError</code>（L123-133）</td><td>随 settings 在创建驱动时固定</td></tr>
+            <tr><td>源码推荐</td><td>注释明确推荐优先用它做网络状况模拟（功能更多）</td><td>仅用于特殊的全局场景</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout reasoning">
+        <p><strong>为什么缺省值不在 <code>NetworkSettings</code> 里统一填好？</strong>因为每个读取方都能通过 <code>TryGet</code> 返回 false 来区分“调用方没配置”与“显式配置为 0”。例如 <code>GetNetworkConfigParameters</code> 在缺省时填入一组常量；<code>GetReliableStageParameters</code> 在缺省时填入 32/64/200；<code>GetFragmentationStageParameters</code> 缺省为 4096；各 <code>stage.StaticInitialize</code> 再读取对应参数写入静态实例缓冲。这样做的好处是 <code>NetworkSettings</code> 本身不知道自己会被谁消费，新增一个 stage 参数不会让核心容器变复杂；代价是同一组默认值散落在各扩展方法里，阅读具体 stage 时必须回到它的 <code>StaticInitialize</code> 与 <code>Get...Parameters</code> 才能确认实际生效值。</p>
+      </div>
+
+      <div class="callout tip">
+        <p><strong>实践建议：</strong>把 <code>NetworkSettings</code> 的配置集中到一个工厂方法里，并为每个配置组合写明意图（“移动端弱网”“编辑器联机调试”等）。在编辑器里让非法参数尽早以 <code>ArgumentException</code> 暴露；但不要依赖发布版也会拒绝非法参数——发布版只打日志然后照常写入。使用默认构造（<code>Allocator.Temp</code>）的 settings 时记得在创建驱动后 <code>Dispose()</code>，或直接用 <code>using var settings = new NetworkSettings();</code>。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>3.3 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>对同一个 <code>NetworkSettings</code> 两次调用 <code>WithNetworkConfigParameters</code>，会发生什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>两次各存一份，<code>TryGet</code> 返回第一份</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>同类型只保留一份，第二次在旧切片上原地覆盖</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>第二次调用抛 <code>InvalidOperationException</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>两次的值会被按字段合并</button>
+          </div>
+          <div class="quiz-explain" hidden><code>AddRawParameterStruct</code> 用 <code>BurstRuntime.GetHashCode64&lt;T&gt;()</code> 作键：<code>TryAdd</code> 失败时取回旧 <code>ParameterSlice</code>，然后 <code>*valuePtr = parameter</code> 整体覆盖。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>在发布版（未开启 <code>ENABLE_UNITY_COLLECTIONS_CHECKS</code>）里添加一个 <code>Validate()</code> 返回 false 的参数，源码行为是？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>抛 <code>ArgumentException</code> 中断添加</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>打印 <code>Debug.LogError</code>，然后仍把参数写入</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>静默丢弃，不打印任何日志</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>把参数值自动修正为默认值</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ValidateParameterOrError</code> 只在 <code>ENABLE_UNITY_COLLECTIONS_CHECKS</code> 下抛异常；否则仅 <code>Debug.LogError</code>，<code>AddRawParameterStruct</code> 继续执行。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>关于 <code>maxMessageSize</code>，哪项与源码一致？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>默认 1472 字节，且只计算用户 payload，不含任何协议头</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>没有上限，只要发送队列有空位就能发任意大</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span>默认 1400 字节（含 pipeline 等头部），合法上限 1472；低于 548 会打印警告</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>默认为 0，表示由 <code>UDPNetworkInterface</code> 自动决定</button>
+          </div>
+          <div class="quiz-explain" hidden><code>NetworkParameterConstants.MaxMessageSize = 1400</code>，<code>AbsoluteMaxMessageSize = 1500 - 20 - 8 = 1472</code>；<code>Validate()</code> 要求 <code>(0, 1472]</code>，合法但小于 548 时输出 <code>LogWarning</code>。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>想给某条 pipeline 加延迟与随机丢包，同时不影响其它 pipeline，应使用哪个入口？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span><code>WithNetworkConfigParameters(performPathMtuDiscovery: true)</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span><code>WithNetworkSimulatorParameters(ReceivePacketLossPercent: 5)</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span><code>WithSimulatorStageParameters(...)</code>，并在创建该 pipeline 时加入 <code>SimulatorPipelineStage</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span><code>WithReliableStageParameters(MaximumResendTime: 5)</code></button>
+          </div>
+          <div class="quiz-explain" hidden><code>WithSimulatorStageParameters</code> 写入 <code>SimulatorUtility.Parameters</code>，由 <code>SimulatorPipelineStage</code> 在所属 pipeline 内读取；<code>WithNetworkSimulatorParameters</code> 对应全局 <code>SimulatorLayer</code>，影响整个接口，且功能更少。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch3-queues.html"><span class="pg-dir">← 上一节</span><span class="pg-title">3.2 PacketsQueue 与内存布局</span></a>
+      <a class="next" href="ch4-loop.html"><span class="pg-dir">下一章 →</span><span class="pg-title">4.1 ScheduleUpdate 生命周期</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

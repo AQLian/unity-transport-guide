@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.3 UDPNetworkInterface 与 Baselib · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="拆解 UDPNetworkInterface：初始化与 PacketsQueue 内存布局、Bind/CreateSocket、基于 Baselib 的批量收发包 FlushSendJob/ReceiveJob、socket 重建与错误码，附逐段源码。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch4-udp-interface">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch4-reliable.html">4.2 ReliableSequenced 协议实现</a><span class="sep">/</span><span class="current">4.3 UDPNetworkInterface 与 Baselib</span></nav>
+      <div class="page-kicker">第 4 章 · 运行原理</div>
+      <h1>UDPNetworkInterface：用一块预分配缓冲和 Baselib 批量收发数据报</h1>
+      <p class="lead"><code>UDPNetworkInterface</code> 是默认驱动背后的最低层接口，也是 <code>INetworkInterface</code> 的官方实现。它不实现连接、重传或分片，只做四件事：把 <code>PacketsQueue</code> 的槽位映射到连续内存、通过 Baselib 批量投递接收请求、把发送队列里的包头与 payload 交给 UDP socket、在 socket 出错时有限度地重建。理解它之后，“为什么队列满会丢包”“为什么修改 MTU 会影响缓冲区大小”“为什么 socket 偶尔重建”都会变得具体。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">4.3 / 5.1 内容页</span>
+        <span class="meta-pill">UDPNetworkInterface</span>
+        <span class="meta-pill">Baselib</span>
+        <span class="meta-pill">FlushSendJob</span>
+        <span class="meta-pill">ReceiveJob</span>
+        <span class="meta-pill mono">~17 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong><code>UDPNetworkInterface</code> 在 <code>Initialize</code> 里按 <code>maxMessageSize + PacketMetadata + NetworkEndpoint</code> 算出每个槽位大小并预分配收/发各一组 <code>UnsafeBaselibNetworkArray</code>；接收缓冲额外多留 <strong>1 字节</strong>，用来发现被 Baselib 静默截断的超大数据报。<code>Bind</code> 创建 Baselib UDP socket 并预先挂满接收请求；<code>ReceiveJob</code> 每次最多用栈上 <code>64</code> 个请求批量回收结果（失败或超长释放缓冲，成功入 <code>ReceiveQueue</code>），端点从 Baselib 紧凑格式转成 <code>NetworkEndpoint</code>。<code>FlushSendJob</code> 分三步：把发送队列的每个包改写成 Baselib 请求并 <code>ScheduleSend</code>、循环 <code>ProcessSend</code> 直到不再 Pending、用 <code>DequeueSend</code> 回收完成结果并把缓冲重新入队，交给 <code>BottomLayer</code> 清空释放。所有 socket 错误都只标记状态：同一更新时间重复出错或累计重建达到 <strong>1000</strong> 次就不可恢复（<code>NetworkSocketError</code>），否则用原绑定地址重建。</p>
+      </div>
+
+      <h2 id="lifecycle">接口边界：它在 NetworkStack 的哪一层</h2>
+      <p>默认 UDP 栈在初始化时把 <code>NetworkInterfaceLayer&lt;UDPNetworkInterface&gt;</code> 包在 <code>UDPNetworkInterface</code> 外面（见 2.1 节）。<code>NetworkInterfaceLayer</code> 的收发方法只是把调用转发给接口，所以调度顺序仍是 4.1 节那样：接收方向自底向上，<code>UDPNetworkInterface.ScheduleReceive</code> 最先跑；发送方向自顶向下，<code>UDPNetworkInterface.ScheduleSend</code> 倒数第二个跑，最后 <code>BottomLayer</code> 清空已发完的槽位。整个类型被 <code>#if !UNITY_WEBGL || UNITY_EDITOR</code> 包住：<strong>WebGL 运行时不能用 UDP</strong>，需要改用 WebSocket；编辑器里仍然可以运行 UDP 以便调试。</p>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">01</span>
+          <h3><code>Initialize</code></h3>
+          <p>读取 <code>NetworkConfigParameters</code>，记录队列容量和 <code>SetDontFragmentBit</code>，为收发缓冲各分配一个 <code>UnsafeBaselibNetworkArray</code>（<span class="src-ref">UDPNetworkInterface.cs L114-140</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">02</span>
+          <h3><code>CreateQueues</code></h3>
+          <p>把每块连续缓冲切成 <code>Metadata | Endpoint | Payload</code> 三段，构造发送与接收用的两个 <code>PacketsQueue</code>（<span class="src-ref">L142-190、L192-208</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">03</span>
+          <h3><code>Bind</code> / <code>Listen</code></h3>
+          <p>创建并绑定 UDP socket，先挂上所有接收请求；UDP 没有监听队列，<code>Listen</code> 直接返回 0（<span class="src-ref">L529-574</span>）。</p>
+        </div>
+      </div>
+
+      <h2 id="buffers">初始化：队列槽位与内存布局</h2>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L114-140（Initialize）"><code class="language-csharp">public unsafe int Initialize(ref NetworkSettings settings, ref int packetPadding)
+{
+    var networkConfiguration = settings.GetNetworkConfigParameters();
+
+    var state = new InternalState
+    {
+        ReceiveQueueCapacity = networkConfiguration.receiveQueueCapacity,
+        SendQueueCapacity = networkConfiguration.sendQueueCapacity,
+        SetDontFragmentBit = networkConfiguration.performPathMtuDiscovery,
+    };
+
+    m_InternalState = new NativeReference&lt;InternalState&gt;(state, Allocator.Persistent);
+
+    var bufferSize = networkConfiguration.maxMessageSize + UnsafeUtility.SizeOf&lt;PacketMetadata&gt;() + UnsafeUtility.SizeOf&lt;NetworkEndpoint&gt;();
+
+    // Baselib 无法区分“恰好塞满接收缓冲”和“数据报比缓冲更大”，后者会被静默截断。
+    // 因此接收缓冲多留 1 字节，超长包到达时就能检测出来。
+    var receiveBufferSize = bufferSize + 1;
+
+    m_ReceiveBuffers = new UnsafeBaselibNetworkArray(state.ReceiveQueueCapacity, receiveBufferSize);
+    m_SendBuffers = new UnsafeBaselibNetworkArray(state.SendQueueCapacity, bufferSize);
+
+    return 0;
+}</code></pre>
+      <p>紧接着，驱动在创建栈队列时调用 <code>CreateQueues</code>。它把 <code>NetworkEndpoint</code> 的大小对齐到 Baselib 注册端点所需的最大值，再据此算出三段偏移：</p>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L142-171、L192-208（CreateQueues 与 PacketBuffer 视图）"><code class="language-csharp">internal void CreateQueues(int sendQueueCapacity, int receiveQueueCapacity, int payloadSize,
+    out PacketsQueue sendQueue, out PacketsQueue receiveQueue)
+{
+    var metadataSize = UnsafeUtility.SizeOf&lt;PacketMetadata&gt;();
+    var endpointSize = UnsafeUtility.SizeOf&lt;NetworkEndpoint&gt;();
+
+    // 注册到 Baselib 的端点可能需要额外字节
+    endpointSize = math.max(endpointSize, (int)Binding.Baselib_RegisteredNetwork_Endpoint_MaxSize);
+
+    m_PacketBufferLayout = new PacketBufferLayout
+    {
+        MetadataOffset = 0,
+        EndpointOffset = (uint)metadataSize,
+        PayloadOffset = (uint)(metadataSize + endpointSize),
+    };
+
+    receiveQueue = new PacketsQueue(metadataSize, payloadSize, endpointSize, receiveQueueCapacity,
+        GetTempPacketBuffersArray(receiveQueueCapacity, ref m_ReceiveBuffers));
+    m_ReceiveQueue = receiveQueue;
+
+    sendQueue = new PacketsQueue(metadataSize, payloadSize, endpointSize, sendQueueCapacity,
+        GetTempPacketBuffersArray(sendQueueCapacity, ref m_SendBuffers));
+
+    // 还会检查 m_SendBuffers / m_ReceiveBuffers 的 ElementSize 是否足以容纳 metadata + payload + endpoint
+}
+
+private unsafe NativeArray&lt;PacketBuffer&gt; GetTempPacketBuffersArray(int capacity, ref UnsafeBaselibNetworkArray buffers)
+{
+    var buffersList = new NativeArray&lt;PacketBuffer&gt;(capacity, Allocator.Temp, NativeArrayOptions.ClearMemory);
+    for (int i = 0; i &lt; capacity; i++)
+    {
+        var bufferPtr = buffers.GetBufferPtr(i);
+        buffersList[i] = new PacketBuffer
+        {
+            Metadata = bufferPtr + (int)m_PacketBufferLayout.MetadataOffset,
+            Endpoint = bufferPtr + (int)m_PacketBufferLayout.EndpointOffset,
+            Payload = bufferPtr + (int)m_PacketBufferLayout.PayloadOffset,
+        };
+    }
+    return buffersList;
+}</code></pre>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row"><span class="l-idx">槽位 0</span><span class="l-name">Metadata (PacketMetadata)</span><span class="l-tag">连接引用、长度、偏移等队列内部元数据</span></div>
+          <div class="layer-row"><span class="l-idx">+ metadataSize</span><span class="l-name">Endpoint (Baselib 最大尺寸)</span><span class="l-tag">收发时存放 Baselib 注册端点 / 对端地址</span></div>
+          <div class="layer-row direction-top"><span class="l-idx">+ endpointSize</span><span class="l-name">Payload（maxMessageSize 字节）</span><span class="l-tag">实际 UDP 数据报内容；接收槽位额外多 1 字节用于超长检测</span></div>
+        </div>
+        <div class="diagram-caption">图 4-4　单个队列槽位在 <code>UnsafeBaselibNetworkArray</code> 中的分段（<span class="src-ref">UDPNetworkInterface.cs L142-171</span>）。<code>PacketBuffer</code> 只是指向同一块连续内存三个位置的指针视图，不拥有内存。</div>
+      </div>
+      <div class="callout warn">
+        <p><strong>容量是启动时写死的：</strong><code>sendQueueCapacity</code> / <code>receiveQueueCapacity</code> / <code>maxMessageSize</code> 都来自 <code>NetworkSettings</code> 的 <code>NetworkConfigParameters</code>，在 <code>NetworkDriver.Create</code> 时就被 <code>Initialize</code> 用于分配缓冲。之后再改 <code>NetworkSettings</code> 不会影响已经创建的驱动；要把容量传给自定义接口的 <code>Initialize(ref NetworkSettings settings, ref int packetPadding)</code>，就在那里读取参数并完成分配。</p>
+      </div>
+
+      <h2 id="bind">Bind、CreateSocket 与 LocalEndpoint</h2>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L529-568（Bind）"><code class="language-csharp">public unsafe int Bind(NetworkEndpoint endpoint)
+{
+    var state = m_InternalState.Value;
+
+    CloseSocket(state.Socket);
+
+    state.SetDontFragmentBit = state.SetDontFragmentBit &amp;&amp; endpoint.Family == NetworkFamily.Ipv4;
+
+    var result = CreateSocket(state.SendQueueCapacity, state.ReceiveQueueCapacity, endpoint, out var newSocket, state.SetDontFragmentBit);
+    if (result == 0)
+    {
+        state.Socket = newSocket;
+        state.SocketStatus = SocketStatus.SocketNormal;
+        state.BindEndpoint = endpoint;
+
+        // 记录实际端口：如果绑定的是临时端口（端口 0），socket 重建时仍绑定同一个端口
+        var address = default(Binding.Baselib_NetworkAddress);
+        var error = default(ErrorState);
+        Binding.Baselib_RegisteredNetwork_Socket_UDP_GetNetworkAddress(newSocket, &amp;address, &amp;error);
+        if (error.code == ErrorCode.Success)
+            state.BindEndpoint = endpoint.WithPort(new NetworkEndpoint(address).Port);
+
+        ResetReceiveQueue(ref m_ReceiveQueue);
+        result = ScheduleAllReceives(newSocket, ref m_ReceiveQueue, ref m_ReceiveBuffers, ref m_PacketBufferLayout);
+    }
+    else
+    {
+        state.Socket = default;
+        state.SocketStatus = SocketStatus.SocketFailed;
+    }
+
+    m_InternalState.Value = state;
+    return result;
+}
+
+public int Listen()
+{
+    return 0;
+}</code></pre>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L576-608（CreateSocket 核心）"><code class="language-csharp">private static unsafe int CreateSocket(int sendQueueCapacity, int receiveQueueCapacity,
+    NetworkEndpoint endpoint, out NetworkSocket socket, bool setDontFragmentBit)
+{
+    var error = default(ErrorState);
+    socket = Binding.Baselib_RegisteredNetwork_Socket_UDP_Create(
+        endpoint.BaselibAddressPtr,
+        Binding.Baselib_NetworkAddress_AddressReuse.DoNotAllow,
+        checked((uint)sendQueueCapacity),
+        checked((uint)receiveQueueCapacity),
+        &amp;error);
+
+    if (error.code != ErrorCode.Success)
+    {
+        if (error.code == Binding.Baselib_ErrorCode.AddressInUse)
+            Debug.LogError($"Failed to bind UDP socket because the address is already in use. Likely because there is another process using port {endpoint.Port}.");
+        else
+            Debug.LogError($"Baselib operation failed. Failed to create UDP socket. (error {(int)error.code}: {GetBaselibErrorMessage(error)})");
+        return (int)Error.StatusCode.NetworkSocketError;
+    }
+
+#if DONT_FRAGMENT_BIT_AVAILABLE
+    if (setDontFragmentBit)
+    {
+        error = default(ErrorState);
+        Binding.Baselib_RegisteredNetwork_Socket_UDP_SetIPv4DontFragHeader(socket, true, &amp;error);
+        // 忽略失败：并非所有平台都支持，只影响性能优化
+    }
+#endif
+    return 0;
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">P</span>
+          <h3>端口 0 与 <code>LocalEndpoint</code></h3>
+          <p>客户端常见写法是 <code>Bind(NetworkEndpoint.AnyIpv4.WithPort(0))</code> 让系统挑临时端口。<code>Bind</code> 成功后立刻查询实际地址并把真实端口写回 <code>BindEndpoint</code>，这样 socket 重建也不会换端口。<code>LocalEndpoint</code> 再次向 Baselib 查询当前地址；查询失败时回退到 <code>BindEndpoint</code>（<span class="src-ref">L94-111</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">L</span>
+          <h3>为什么 <code>Listen()</code> 空实现</h3>
+          <p>UDP socket 本身无连接、无监听队列。UTP 的“服务器监听”由上层连接层完成：<code>Bind</code> 已在 7777 端口收包，握手包到达后由 <code>SimpleConnectionLayer</code> / <code>ConnectionList</code> 生成待 <code>Accept</code> 的连接。因此 UDP 接口的 <code>Listen</code> 只需返回 <code>0</code>。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">D</span>
+          <h3>DF 位只对 IPv4 设置</h3>
+          <p><code>SetDontFragmentBit</code> 初值来自 <code>NetworkConfigParameters.performPathMtuDiscovery</code>；<code>Bind</code> 时若端点不是 IPv4 则关闭。真正设置时调用 <code>SetIPv4DontFragHeader</code>，失败不报错，只是失去路径 MTU 发现优化（<span class="src-ref">L535、L595-603</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">!</span>
+          <h3>绑定失败进入 <code>SocketFailed</code></h3>
+          <p><code>Bind</code> 返回 <code>NetworkSocketError (-11)</code>，状态设为 <code>SocketFailed</code>。注意地址复用设为 <code>DoNotAllow</code>，同一地址端口被占用时会明确记录 <em>“Failed to bind UDP socket because the address is already in use…”</em>。</p>
+        </div>
+      </div>
+
+      <h2 id="receive">接收路径：先挂请求，再批量回收</h2>
+      <p><code>ScheduleReceive</code> 进入时先处理遗留的 socket 重建请求，若已失败则写错误码并直接返回依赖；否则调度 <code>ReceiveJob</code>（<span class="src-ref">L491-511</span>）。<code>ReceiveJob</code> 的关键顺序如下：</p>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L358-443（ReceiveJob 核心摘录）"><code class="language-csharp">public unsafe void Execute()
+{
+    // 1) 更新内部状态里的帧时间
+    var state = InternalState.Value;
+    state.LastUpdateTime = UpdateTime;
+    InternalState.Value = state;
+
+    var socket = InternalState.Value.Socket;
+
+    // 2) 如果这个更新时刻刚重建过 socket，需要清空并重置接收队列
+    if (InternalState.Value.LastSocketRecreateTime == UpdateTime)
+        ResetReceiveQueue(ref ReceiveQueue);
+
+    // 3) Baselib 要求先挂好接收请求，数据到达时才有着落；这里把缓冲能容纳的请求全部挂上
+    if (ScheduleAllReceives(socket, ref ReceiveQueue, ref ReceiveBuffers, ref PacketBufferLayout) != 0)
+    {
+        MarkSocketAsNeedingRecreate(ref InternalState);
+        return;
+    }
+
+    var error = default(ErrorState);
+    var pollCount = ReceiveQueue.Capacity;
+    var status = default(Binding.Baselib_RegisteredNetwork_ProcessStatus);
+    while (pollCount-- &gt; 0)
+    {
+        status = Binding.Baselib_RegisteredNetwork_Socket_UDP_ProcessRecv(socket, &amp;error);
+        if (status != Binding.Baselib_RegisteredNetwork_ProcessStatus.Pending)
+            break;
+    }
+
+    var results = stackalloc CompletionResult[(int)k_RequestsBatchSize];  // 64
+    var dequeueAgain = true;
+    var totalCount = 0;
+    var failedCount = 0;
+
+    while (dequeueAgain)
+    {
+        // 从完成队列批量取出，最多 64 个
+        var count = (int)Binding.Baselib_RegisteredNetwork_Socket_UDP_DequeueRecv(socket, results, k_RequestsBatchSize, &amp;error);
+        if (error.code != ErrorCode.Success)
+            return;
+
+        totalCount += count;
+        for (int i = 0; i &lt; count; i++)
+        {
+            var bufferIndex = (int)results[i].requestUserdata - 1;
+
+            if (results[i].status == Binding.Baselib_RegisteredNetwork_CompletionStatus.Failed)
+            {
+                failedCount++;
+                ReceiveQueue.ReleaseBuffer(bufferIndex);
+                continue;
+            }
+
+            var receivedBytes = (int)results[i].bytesTransferred;
+            // 小于等于 0 或超过 PayloadCapacity（包括多出的那 1 字节检测位）都丢弃
+            if (receivedBytes &lt;= 0 || receivedBytes &gt; ReceiveQueue.PayloadCapacity)
+            {
+                ReceiveQueue.ReleaseBuffer(bufferIndex);
+                continue;
+            }
+
+            if (!ReceiveQueue.EnqueuePacket(bufferIndex, out var packetProcessor))
+            {
+                Result.ErrorCode = (int)Error.StatusCode.NetworkReceiveQueueFull;
+                Debug.LogError("Could not enqueue received packet.");
+                return;
+            }
+
+            packetProcessor.SetUnsafeMetadata(receivedBytes);
+        }
+
+        // 本批取满 64 个，可能还有更多
+        dequeueAgain = count == (int)k_RequestsBatchSize;
+    }
+
+    // 4) 如果所有完成的请求都失败，进一步判断 socket 是否损坏（见下文）
+    if (totalCount &gt; 0 &amp;&amp; totalCount == failedCount)
+    {
+        // iOS 系列直接标记重建；其他平台调用 GetNetworkAddress 探测
+    }
+
+    ConvertEndpointsToGeneric();
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3><code>ScheduleAllReceives</code>：分批预挂</h3>
+          <p>它在栈上开 <code>NetworkRequest[64]</code>，用 <code>TryAcquireBuffer</code> 拿空闲槽位，每凑满 64 个就调用一次 <code>Baselib_RegisteredNetwork_Socket_UDP_ScheduleRecv</code>，直到槽位耗尽或一次不足 64（<span class="src-ref">L710-741</span>）。<code>requestUserdata = bufferIndex + 1</code>，所以回收时用 <code>- 1</code> 还原下标，同时避开 0 值。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">T</span>
+          <h3>端点转换与坏包丢弃</h3>
+          <p>成功入队的包此时还存着 Baselib 的紧凑端点格式。最后的 <code>ConvertEndpointsToGeneric</code> 遍历 <code>ReceiveQueue</code>，用 <code>Baselib_RegisteredNetwork_Endpoint_GetNetworkAddress</code> 还原成 64 字节的通用 <code>NetworkEndpoint</code> 写回槽位；转换失败的包调用 <code>Drop()</code>（<span class="src-ref">L475-487、L668-683</span>）。</p>
+        </div>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>为什么要“全失败”还要再探测一次？</strong>源码注释（<span class="src-ref">L445-459</span>）解释了 Baselib 的限制：请求失败可能只是瞬时错误，Baselib 没有把底层原生错误码冒泡出来，不能仅凭失败就宣布 socket 死亡。于是先对所有完成结果统计，只有 <code>totalCount &gt; 0 &amp;&amp; totalCount == failedCount</code> 时才进一步调用 <code>GetNetworkAddress</code>（多数平台等价于 <code>getsockname</code>）检查 socket 是否真的无效；iOS / tvOS / visionOS 非编辑器环境例外，因为被系统挂起后 socket 可能仍返回有效地址，所以直接标记重建。这也解释了 2.7.x 的变更日志里关于“瞬时 socket 错误不再导致无谓重建”的修复。</p>
+      </div>
+
+      <h2 id="send">发送路径：FlushSendJob 的三步舞</h2>
+      <p><code>ScheduleSend</code> 只在 <code>SocketStatus == SocketNormal</code> 时调度 <code>FlushSendJob</code>，否则直接返回依赖（<span class="src-ref">L514-526</span>）。<code>FlushSendJob.Execute</code> 依次调用 <code>ScheduleSendRequests → ProcessSendRequests → ProcessSendResults</code>（<span class="src-ref">L230-235</span>）。</p>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L237-344（FlushSendJob 核心摘录）"><code class="language-csharp">private unsafe void ScheduleSendRequests()
+{
+    var error = default(ErrorState);
+    var count = SendQueue.Count;
+
+    var requests = new NativeList&lt;NetworkRequest&gt;(count, Allocator.Temp);
+    var requestsPtr = (NetworkRequest*)requests.GetUnsafePtr();
+    var queueIndices = new NativeList&lt;int&gt;(count, Allocator.Temp);
+
+    // 1) 把 SendQueue 里的每个包改写成 Baselib 发送请求
+    for (int i = 0; i &lt; count; i++)
+    {
+        var packetProcessor = SendQueue[i];
+        if (packetProcessor.Length == 0)
+            continue;
+
+        var request = GetRequest(SendQueue.GetPacketBufferIndex(i), ref SendBuffers, ref PacketBufferLayout);
+
+        request.payload.offset += (uint)packetProcessor.Offset;
+        request.payload.data += packetProcessor.Offset;
+        request.payload.size = (uint)packetProcessor.Length;
+
+        // 把槽位里存的 NetworkEndpoint 转成 Baselib 注册端点
+        var endpoint = *(Binding.Baselib_NetworkAddress*)request.remoteEndpoint.slice.data;
+        Binding.Baselib_RegisteredNetwork_Endpoint_Create(&amp;endpoint, request.remoteEndpoint.slice, &amp;error);
+        if (error.code != ErrorCode.Success)
+        {
+            Debug.LogError($"Couldn't create Baselib network endpoint: {GetBaselibErrorMessage(error)}");
+            packetProcessor.Drop();
+            continue;
+        }
+
+        requests.Add(request);
+        queueIndices.Add(i);
+    }
+
+    // 2) 一次性提交给 Baselib
+    var scheduledCount = (int)Binding.Baselib_RegisteredNetwork_Socket_UDP_ScheduleSend(
+        InternalState.Value.Socket, requestsPtr, (uint)requests.Length, &amp;error);
+    if (error.code != ErrorCode.Success)
+    {
+        Debug.LogError($"Baselib operation failed. Couldn't schedule send requests. (native error: {(int)error.nativeErrorCode})");
+        MarkSocketAsNeedingRecreate(ref InternalState);
+        return;
+    }
+
+    // 3) 已被 Baselib 接管的槽位先出队，但暂不释放缓冲（等发送完成后再回收）
+    for (int i = 0; i &lt; scheduledCount; i++)
+        SendQueue.DequeuePacketNoRelease(queueIndices[i]);
+}
+
+private unsafe void ProcessSendRequests()
+{
+    var error = default(ErrorState);
+    var socket = InternalState.Value.Socket;
+    var count = SendQueue.Capacity;
+
+    // 推动实际发送；最多循环 Capacity 次避免死锁
+    while (count-- &gt; 0)
+    {
+        var status = Binding.Baselib_RegisteredNetwork_Socket_UDP_ProcessSend(socket, &amp;error);
+        if (status != Binding.Baselib_RegisteredNetwork_ProcessStatus.Pending)
+            break;
+    }
+}
+
+private unsafe void ProcessSendResults()
+{
+    var results = new NativeArray&lt;CompletionResult&gt;(SendQueue.Capacity, Allocator.Temp);
+    var resultsPtr = (CompletionResult*)results.GetUnsafePtr();
+
+    var error = default(ErrorState);
+    var count = (int)Binding.Baselib_RegisteredNetwork_Socket_UDP_DequeueSend(
+        InternalState.Value.Socket, resultsPtr, (uint)results.Length, &amp;error);
+    if (error.code != ErrorCode.Success)
+    {
+        Debug.LogError("Baselib operation failed. Couldn't dequeue send results.");
+        return;
+    }
+
+    // 把所有已完成的发送缓冲重新入队：这样更低层（BottomLayer）才有机会清空 SendQueue 并释放缓冲
+    for (int i = 0; i &lt; count; i++)
+    {
+        var bufferIndex = results[i].requestUserdata.ToInt32() - 1;
+        SendQueue.EnqueuePacket(bufferIndex, out _);
+    }
+
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+    // 统计并警告失败的发送
+#endif
+}</code></pre>
+      <div class="callout reasoning">
+        <p><strong>为什么“发送完成”后又把槽位塞回 SendQueue？</strong>因为 <code>PacketsQueue</code> 的槽位由驱动统一持有，真正释放（归还待发池）发生在依赖链最后的 <code>BottomLayer.ScheduleSend</code>：它调度一个 <code>ClearJob</code> 执行 <code>SendQueue.Clear()</code>。如果 <code>ProcessSendResults</code> 直接释放，反倒打破了“底层队列清空 = 本帧发送全部结束”的约定；重新入队后，<code>BottomLayer</code> 的 <code>Clear</code> 会把仍在队列里的已完成槽位一次性归还。这也对应 4.1 节 <code>bottomlayer</code> 的职责。</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>步骤</th><th>失败时行为</th><th>队列/缓冲状态</th></tr></thead>
+          <tbody>
+            <tr><td><code>ScheduleSendRequests</code></td><td>端点转换失败：记录错误并 <code>packetProcessor.Drop()</code> 跳过该包；<code>ScheduleSend</code> 整体失败：记录错误并 <code>MarkSocketAsNeedingRecreate</code> 后返回。</td><td>成功被 Baselib 接管的槽位用 <code>DequeuePacketNoRelease</code> 出队，缓冲暂不归还；未接管的留在队列中。</td></tr>
+            <tr><td><code>ProcessSendRequests</code></td><td>只循环到状态不再为 Pending 或循环上限 <code>SendQueue.Capacity</code>；不直接抛错。</td><td>推动 Baselib 内部发送进度。</td></tr>
+            <tr><td><code>ProcessSendResults</code></td><td>出队失败只记录错误返回；通过 Collections Checks 统计失败发送并打警告。</td><td>完成（成功或失败）的槽位重新 <code>EnqueuePacket</code>，随后由 <code>BottomLayer.ClearJob</code> 清空。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="recovery">Socket 状态机：NeedsRecreate 与 SocketFailed</h2>
+      <pre data-title="Runtime/UDPNetworkInterface.cs L622-650（RecreateSocket）"><code class="language-csharp">private void RecreateSocket(long updateTime)
+{
+    var state = m_InternalState.Value;
+
+    // 同一更新时刻已经重建过一次，或累计重建次数达到上限：认定不可恢复
+    if (state.LastSocketRecreateTime == state.LastUpdateTime || state.NumSocketRecreate &gt;= k_MaxNumSocketRecreate)
+    {
+        Debug.LogError("Unrecoverable socket failure. An unknown condition is preventing the application from reliably creating sockets.");
+        state.SocketStatus = SocketStatus.SocketFailed;
+    }
+    else
+    {
+        Debug.LogWarning("Socket error encountered; attempting recovery by creating a new one.");
+        state.LastSocketRecreateTime = updateTime;
+        state.NumSocketRecreate++;
+
+        CloseSocket(state.Socket);
+        var result = CreateSocket(state.SendQueueCapacity, state.ReceiveQueueCapacity, state.BindEndpoint, out var newSocket, state.SetDontFragmentBit);
+        if (result == 0)
+        {
+            state.Socket = newSocket;
+            state.SocketStatus = SocketStatus.SocketNormal;
+        }
+    }
+
+    m_InternalState.Value = state;
+}</code></pre>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">SocketNormal</div><div class="fn-t">正常收发</div><div class="fn-d">收到 Baselib 错误（ScheduleRecv / ScheduleSend）或全部接收请求失败且探测异常时，进入下一状态。</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">SocketNeedsRecreate</div><div class="fn-t">等待下一次调度</div><div class="fn-d"><code>ScheduleReceive</code> 进入时调用 <code>RecreateSocket(arguments.Time)</code>；成功回到 Normal，失败则保留状态等下次或达到上限。</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">SocketFailed</div><div class="fn-t">不可恢复</div><div class="fn-d"><code>ScheduleReceive</code> 写 <code>NetworkSocketError</code> 并返回；<code>ScheduleSend</code> 直接返回依赖，不再发任何包。</div></div>
+        </div>
+        <div class="diagram-caption">图 4-5　UDP socket 的三态与重建上限 <code>k_MaxNumSocketRecreate = 1000</code>（<span class="src-ref">UDPNetworkInterface.cs L57、L66-71、L491-526、L622-657</span>）。</div>
+      </div>
+      <div class="callout warn">
+        <p><strong>重建不是免费的：</strong>重建会关闭旧 socket 并用保存的 <code>BindEndpoint</code> 重新创建；下一次 <code>ReceiveJob</code> 若发现 <code>LastSocketRecreateTime == UpdateTime</code>，会先重置接收队列并重新挂满请求。在途或已排队尚未被上层消费的旧接收缓冲可能因此被清掉；协议层（如可靠 stage）通过超时重传兜底。若应用在几帧内看到连续重建警告，应该检查端口占用、系统休眠或底层网络变化，而不是屏蔽日志。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>4.3 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span><code>UDPNetworkInterface</code> 为什么把接收槽位大小设为 <code>maxMessageSize + metadata + endpoint + 1</code>？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>为了给 ACK 掩码预留 1 字节</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>Baselib 会静默截断超过接收缓冲的数据报，多 1 字节可检测出超长包并丢弃</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>为了存放 <code>DisconnectReason</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>为了让发送队列也能复用接收缓冲区</button>
+          </div>
+          <div class="quiz-explain" hidden>源码注释说明 Baselib 无法区分“恰好填满”与“被截断”，所以 <code>receiveBufferSize = bufferSize + 1</code>。<code>ReceiveJob</code> 中 <code>receivedBytes &gt; ReceiveQueue.PayloadCapacity</code> 即丢弃并释放缓冲。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>关于 <code>FlushSendJob.ProcessSendResults</code> 把完成的发送槽位重新 <code>EnqueuePacket</code>，哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>是为了让这些包下一帧再发一次</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>把槽位交回 <code>SendQueue</code>，最终由 <code>BottomLayer</code> 的 <code>ClearJob</code> 执行 <code>SendQueue.Clear()</code> 统一释放</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>为了复用接收队列的槽位</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>为了触发 pipeline 层的普通 ACK</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ScheduleSendRequests</code> 用 <code>DequeuePacketNoRelease</code> 将已交给 Baselib 的槽位移出队列并保留缓冲；<code>ProcessSendResults</code> 再把完成的槽位入队，<code>ScheduleSend</code> 依赖链最后的 <code>BottomLayer.ScheduleSend</code> 调度 <code>ClearJob</code> 清空队列、归还槽位。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>某次 <code>ReceiveJob</code> 完成的接收请求全部失败（<code>totalCount == failedCount</code>）。源码接下来通常会怎么做？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>立刻调用 <code>Disconnect</code> 断开所有连接</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>先通过 <code>GetNetworkAddress</code>（类似 <code>getsockname</code>）探测 socket；探测失败才标记重建，iOS 系列非编辑器环境则直接标记重建</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>忽略这些失败，什么都不做</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>把发送队列全部清空后退出应用</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">L445-473</span> 的注释说明 Baselib 对瞬时错误与 socket 损坏都会把请求标为失败，不能直接判死；因此用 <code>GetNetworkAddress</code> 做二次探测。iOS / tvOS / visionOS 非编辑器环境因唤醒后 socket 可能仍报告有效地址，直接 <code>MarkSocketAsNeedingRecreate</code>。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span><code>UDPNetworkInterface.Listen()</code> 的实现是 <code>return 0;</code>，为什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>UDP 没有面向连接的监听队列；<code>Bind</code> 已创建并绑定 socket，连接管理由上层完成</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>这是一个尚未实现的占位符，服务器因此无法接受任何连接</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>因为所有 UDP socket 一旦创建就自动处于监听状态，上层无法拒绝连接</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>因为 <code>Listen</code> 应由 <code>ScheduleReceive</code> 每帧调用并设置标志</button>
+          </div>
+          <div class="quiz-explain" hidden>UDP 接口仅提供数据报收发，不维护连接状态。<code>Bind</code> 已经让 socket 在端口上收包；收到握手请求后由连接层和 <code>Accept</code> 流程决定是否接受。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch4-reliable.html"><span class="pg-dir">← 上一节</span><span class="pg-title">4.2 ReliableSequenced 协议实现</span></a>
+      <a class="next" href="ch5-interfaces.html"><span class="pg-dir">下一节 →</span><span class="pg-title">5.1 扩展接口与自定义 Stage</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

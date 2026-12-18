@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.1 扩展接口与自定义 Stage · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="从契约到代码：实现 INetworkInterface 自定义网络接口、实现 INetworkPipelineStage 自定义流水线 stage、用 INetworkParameter 扩展 NetworkSettings，并掌握注册顺序、容量对齐与 Requests 调度语义。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch5-interfaces">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch4-udp-interface.html">4.3 UDPNetworkInterface 与 Baselib</a><span class="sep">/</span><span class="current">5.1 扩展接口与自定义 Stage</span></nav>
+      <div class="page-kicker">第 5 章 · 扩展与实战</div>
+      <h1>扩展点：自定义网络接口、Pipeline Stage 与参数</h1>
+      <p class="lead">前面几章都在读现成实现；这一节把扩展契约收拢成三件事：<code>INetworkInterface</code> 决定数据包如何进出系统，<code>INetworkPipelineStage</code> 决定数据包在收发路径上被如何加工，<code>INetworkParameter</code> 决定把配置安全地送进这两者。三者都围绕一个约束设计：<strong>无托管状态、可放进 Job、可被 Burst 编译</strong>。下面按“契约 → 最小实现 → 完整自定义 Stage → 注册与坑”的顺序落地。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">5.1 / 5.1 内容页</span>
+        <span class="meta-pill">INetworkInterface</span>
+        <span class="meta-pill">INetworkPipelineStage</span>
+        <span class="meta-pill">INetworkParameter</span>
+        <span class="meta-pill">Burst</span>
+        <span class="meta-pill mono">~20 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>写自定义接口就是实现 <code>INetworkInterface</code> 的 5 个方法/属性：<code>Initialize</code>（读 settings、必要时给 <code>packetPadding</code> 加值）、<code>ScheduleReceive</code>（把收到的包塞进 <code>arguments.ReceiveQueue</code>）、<code>ScheduleSend</code>（处理并清空 <code>arguments.SendQueue</code>）、<code>Bind</code>、<code>Listen</code>，再加 <code>LocalEndpoint</code> 与 <code>Dispose</code>；结构体必须 <code>unmanaged</code>，托管实现可用 <code>WrapToUnmanaged()</code> 包装。写自定义 stage 则实现 <code>INetworkPipelineStage</code>：<code>StaticSize</code> 声明静态存储大小，<code>StaticInitialize</code> 用设置初始化静态状态并返回装满三个函数指针和 4 个容量值的 <code>NetworkPipelineStage</code>；三个回调必须标注 <code>[BurstCompile(DisableDirectCall = true)]</code> 和 <code>[MonoPInvokeCallback]</code>。调用顺序上，必须先 <code>NetworkDriver.Create</code>，再 <code>RegisterPipelineStage</code>，再 <code>CreatePipeline</code>，最后才是 <code>Bind / Listen / Connect</code>。自定义配置用 <code>INetworkParameter</code> + <code>AddRawParameterStruct</code> 放进 <code>NetworkSettings</code>，在 <code>StaticInitialize</code> 中读取；读取方必须为缺省情况提供默认值。</p>
+      </div>
+
+      <h2 id="interface">INetworkInterface：最低层契约</h2>
+      <p>接口文档把它定义为“<strong>最底层的网络接口，直接对网络收发数据包，概念上像 socket</strong>”，并把 2.7.5 的完整契约列得很短（<span class="src-ref">Runtime/INetworkInterface.cs L68-138</span>）：</p>
+      <pre data-title="Runtime/INetworkInterface.cs L83-138（完整接口定义）"><code class="language-csharp">public interface INetworkInterface : IDisposable
+{
+    /// LocalEndpoint：Bind 之后才有意义，等价于 BSD 的 getsockname
+    NetworkEndpoint LocalEndpoint { get; }
+
+    /// 读取 settings；返回值通过 ref packetPadding 报告本接口在数据包开头额外加了多少 padding
+    int Initialize(ref NetworkSettings settings, ref int packetPadding);
+
+    /// 调度接收 Job：从底层读出数据并放入 arguments.ReceiveQueue
+    JobHandle ScheduleReceive(ref ReceiveJobArguments arguments, JobHandle dep);
+
+    /// 调度发送 Job：把 arguments.SendQueue 中待发的包刷到网络
+    JobHandle ScheduleSend(ref SendJobArguments arguments, JobHandle dep);
+
+    /// 绑定本地端点
+    int Bind(NetworkEndpoint endpoint);
+
+    /// 开始监听（通常只有服务器调用）
+    int Listen();
+}</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>成员</th><th>调用时机 / 契约</th><th>实现要点</th></tr></thead>
+          <tbody>
+            <tr><td><code>Initialize(ref NetworkSettings, ref int packetPadding)</code></td><td>驱动创建时由 <code>NetworkStack.InitializeForSettings</code> 调用一次。</td><td>用 <code>settings.GetNetworkConfigParameters()</code> 等读取队列容量、最大消息尺寸；如果接口会在 payload 前写自己的头，把需要的字节数累加到 <code>packetPadding</code>。返回 0 成功，负数错误码失败。</td></tr>
+            <tr><td><code>ScheduleReceive</code></td><td>每次 <code>ScheduleUpdate</code> 的接收阶段调用（自底向上第一个节点）。</td><td>返回的 Job 必须依赖传入的 <code>dep</code>；把收到的数据通过 <code>arguments.ReceiveQueue.EnqueuePacket</code> 入队，并设置元数据与 <code>EndpointRef</code>；用 <code>arguments.ReceiveResult.ErrorCode</code> 报告接收错误。</td></tr>
+            <tr><td><code>ScheduleSend</code></td><td>每次 <code>ScheduleUpdate</code> 的发送阶段调用（自顶向下，之后还有 <code>BottomLayer</code> 清空队列）。</td><td>读取 <code>arguments.SendQueue</code> 中每个 <code>PacketProcessor</code>（<code>Length</code>、<code>Offset</code>、<code>EndpointRef</code>、payload 指针）并发送；完成后队列由下层 <code>BottomLayer</code> 统一清空，通常不要把仍在发送中的槽位提前释放。</td></tr>
+            <tr><td><code>Bind</code> / <code>Listen</code></td><td>服务器 <code>Bind</code> 后 <code>Listen</code>；客户端 <code>Connect</code> 隐式绑定。</td><td>返回 0 或负的 <code>Error.StatusCode</code>。UDP 的 <code>Listen</code> 无实际操作；基于流的接口可在这里启动接受流程。</td></tr>
+            <tr><td><code>LocalEndpoint</code></td><td><code>Bind</code> 完成之后访问。</td><td>返回实际绑定到的地址与端口（例如端口 0 被系统分配后得到的真实端口）。</td></tr>
+            <tr><td><code>Dispose</code></td><td>驱动释放时调用。</td><td>释放 socket、非托管分配与自身持有的容器；实现应保证重复释放安全。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>为什么接口要求 <code>unmanaged</code> 结构体？</strong>因为接口实例被嵌进 <code>NetworkStack</code> 并随收发 Job 一起复制进 Burst 代码，不能带托管对象引用。<code>NetworkDriver.Create&lt;N&gt;(N networkInterface)</code> 的泛型约束正是 <code>where N : unmanaged, INetworkInterface</code>（<span class="src-ref">NetworkDriver.cs L485-503</span>）。驱动在 <code>Create</code> 里还会把 <code>NetworkSettings</code> 深拷贝成内部持久副本（L533），再调用 <code>NetworkStack.InitializeForSettings</code> 把接口、settings 和收发队列装配起来（L551）。</p>
+      </div>
+
+      <h2 id="minimal-interface">最小实现：一个“只丢包”的接口骨架</h2>
+      <p>下面的 <code>DropNetworkInterface</code> 实现了完整接口：它不绑定真实端口，接收方向什么都不做，发送方向直接 <code>SendQueue.Clear()</code> 丢弃并释放所有槽位。它不能完成连接，但可以作为自定义接口的编译骨架，清楚展示每个成员要填什么：</p>
+      <pre data-title="自定义 INetworkInterface 的最小可编译骨架"><code class="language-csharp">using Unity.Jobs;
+using Unity.Networking.Transport;
+
+// 空结构体也是 unmanaged，可直接传给 NetworkDriver.Create
+public struct DropNetworkInterface : INetworkInterface
+{
+    public NetworkEndpoint LocalEndpoint =&gt; default;
+
+    public int Initialize(ref NetworkSettings settings, ref int packetPadding)
+    {
+        // 需要配置时：var cfg = settings.GetNetworkConfigParameters();
+        // 若接口在 payload 前加自己的头部，把它需要的最大字节数加到 packetPadding
+        return 0;
+    }
+
+    public JobHandle ScheduleReceive(ref ReceiveJobArguments arguments, JobHandle dep)
+    {
+        // 不接收任何数据；真实接口应在这里把数据包入队到 arguments.ReceiveQueue
+        return dep;
+    }
+
+    public JobHandle ScheduleSend(ref SendJobArguments arguments, JobHandle dep)
+    {
+        // 丢弃并释放发送队列中的所有槽位（真实接口应在这里发送它们）
+        arguments.SendQueue.Clear();
+        return dep;
+    }
+
+    public int Bind(NetworkEndpoint endpoint) =&gt; 0;
+    public int Listen() =&gt; 0;
+    public void Dispose() { }
+}
+
+// 使用自定义接口创建驱动
+// using var driver = NetworkDriver.Create(new DropNetworkInterface());</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">M</span>
+          <h3>托管接口：<code>WrapToUnmanaged</code></h3>
+          <p>如果确实需要调用托管库，先实现普通类 <code>T : INetworkInterface</code>，再调用 <code>networkInterface.WrapToUnmanaged()</code> 得到 <code>NetworkInterfaceUnmanagedWrapper&lt;T&gt;</code>（<span class="src-ref">NetworkInterfaceUnmanagedWrapper.cs L261-275</span>），然后 <code>NetworkDriver.Create(wrapped)</code>。包装器内部通过函数指针与 <code>ManagedCallWrapper</code> 中转，有额外开销且不能全部 Burst 化（<span class="src-ref">INetworkInterface.cs L75-81</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">B</span>
+          <h3>内置接口与跨平台选择</h3>
+          <p><code>NetworkDriver.Create(settings)</code> 在非 WebGL 平台默认使用 <code>UDPNetworkInterface</code>，在 WebGL 运行时改用 <code>IPCNetworkInterface</code>（<span class="src-ref">NetworkDriver.cs L464-471</span>）。需要显式选择时传具体接口：<code>new UDPNetworkInterface()</code>、<code>new WebSocketNetworkInterface()</code> 等，后者正是 CrossPlay 示例的做法。</p>
+        </div>
+      </div>
+
+      <h2 id="stage-contract">INetworkPipelineStage：函数指针与四块缓冲</h2>
+      <p>第 2.2 节从组装器角度看过 Pipeline；这里从实现者角度把契约拼起来。<code>INetworkPipelineStage</code> 本身只有两个成员（<span class="src-ref">Runtime/NetworkPipeline.cs L123-143</span>）：</p>
+      <pre data-title="Runtime/NetworkPipeline.cs L123-143（INetworkPipelineStage）"><code class="language-csharp">public unsafe interface INetworkPipelineStage
+{
+    NetworkPipelineStage StaticInitialize(byte* staticInstanceBuffer, int staticInstanceBufferLength, NetworkSettings settings);
+    int StaticSize { get; }
+}</code></pre>
+      <p><code>StaticInitialize</code> 由 <code>RegisterPipelineStage&lt;T&gt;</code> 在注册时调用，返回一个装满函数指针与容量描述的 <code>NetworkPipelineStage</code>（<span class="src-ref">L151-260</span>）：</p>
+      <pre data-title="Runtime/NetworkPipeline.cs L162-169、L186-232（构造函数、Requests 与委托签名）"><code class="language-csharp">public NetworkPipelineStage(
+    TransportFunctionPointer&lt;ReceiveDelegate&gt; Receive,
+    TransportFunctionPointer&lt;SendDelegate&gt; Send,
+    TransportFunctionPointer&lt;InitializeConnectionDelegate&gt; InitializeConnection,
+    int ReceiveCapacity, int SendCapacity, int HeaderCapacity, int SharedStateCapacity,
+    int PayloadCapacity = 0)   // 0 表示不限制
+{ /* ... */ }
+
+[Flags]
+public enum Requests
+{
+    None = 0,
+    Resume = 1,        // 立即在当前方向重入本 stage
+    Update = 2,        // 下一帧的 Update 中再跑本方向（空输入）
+    SendUpdate = 4,    // 从 Receive 请求下一帧跑发送方向的 Update
+    Error = 8,         // 请求上报错误
+}
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void ReceiveDelegate(ref NetworkPipelineContext ctx, ref InboundRecvBuffer inboundBuffer,
+    ref Requests requests, int systemHeadersSize);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate int SendDelegate(ref NetworkPipelineContext ctx, ref InboundSendBuffer inboundBuffer,
+    ref Requests requests, int systemHeadersSize);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void InitializeConnectionDelegate(byte* staticInstanceBuffer, int staticInstanceBufferLength,
+    byte* sendProcessBuffer, int sendProcessBufferLength, byte* recvProcessBuffer, int recvProcessBufferLength,
+    byte* sharedProcessBuffer, int sharedProcessBufferLength);</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>缓冲 / 字段</th><th>作用域</th><th>生命周期与用途</th></tr></thead>
+          <tbody>
+            <tr><td><code>staticInstanceBuffer</code>（<code>NetworkPipelineContext.staticInstanceBuffer</code>）</td><td>该 stage 注册后<strong>全局共享</strong>，所有连接、所有使用它的 pipeline 共用。</td><td>大小由 <code>StaticSize</code> 声明，在 <code>RegisterPipelineStage</code> 中从 <code>m_StaticInstanceBuffer</code> 划出并 16 字节对齐；<code>StaticInitialize</code> 把从 <code>NetworkSettings</code> 读到的配置写进去，运行时只读。适合存参数，不要在运行时修改它（<span class="src-ref">L786-804</span>）。</td></tr>
+            <tr><td><code>internalProcessBuffer</code></td><td>每个 <code>(pipeline, connection, stage)</code> 各有独立的<strong>发送</strong>与<strong>接收</strong>两块。</td><td>容量分别来自 <code>SendCapacity</code> 与 <code>ReceiveCapacity</code>。发送回调拿发送缓冲，接收回调拿接收缓冲，不能指望另一方向能看到；适合序号、滑动窗口、临时状态等。</td></tr>
+            <tr><td><code>internalSharedProcessBuffer</code></td><td>每个 <code>(pipeline, connection, stage)</code> 一块，收发两个方向共享。</td><td>容量来自 <code>SharedStateCapacity</code>。可靠 stage 就用它保存 <code>SentPackets</code> / <code>ReceivedPackets</code> / RTT 统计等双向协议状态。</td></tr>
+            <tr><td><code>ctx.header</code></td><td>发送回调可写的头部切片。</td><td>由 pipeline 处理器的发送循环在 payload 前方预留并绑定为 <code>DataStreamWriter</code>，容量为 <code>HeaderCapacity</code>。写入的字节最终会被折叠成线缆上的 stage 头；接收方向需要用 <code>InboundRecvBuffer.Slice</code> 自行剥离。</td></tr>
+            <tr><td><code>inboundBuffer</code>（发/收）</td><td>当前包的可变视图。</td><td>发送侧 <code>InboundSendBuffer</code> 提供带/不带头的指针与长度；接收侧 <code>InboundRecvBuffer</code> 置为 <code>default</code> 即表示丢弃该包、不再传给上层；<code>Slice(n)</code> 向后跳过 n 字节头。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>谁先谁后？</strong><code>CreatePipeline</code> 传入的 stage 顺序 = <strong>发送顺序</strong>（索引 0 → N-1）；接收时反序（<span class="src-ref">NetworkDriver.cs L812-817</span>、<code>NetworkPipeline.cs L1080、L1120</code>）。发送循环里每个 stage 占用的 header 空间位于带头发缓冲的前部，处理完一个 stage 后 <code>inboundBuffer.buffer</code> 指向“剩余头部 + payload”；因此后发送的 stage 的头在线缆上排得更靠前。接收端从最后一个 stage 开始，正好先读到它自己的头，逐层 <code>Slice</code> 剥掉，最后把纯 payload 交给 <code>Receiver.PushDataEvent</code>（L1145-1146）。</p>
+      </div>
+
+      <h2 id="marker">完整示例：带 1 字节标记头的 MarkerStage</h2>
+      <p>官方的 <code>NullPipelineStage</code> 三个回调全为空、所有容量为 0（<span class="src-ref">Runtime/Pipelines/NullPipelineStage.cs L1-52</span>），适合当模板。下面的 <code>MarkerStage</code> 在此基础上增加一个可配置的 1 字节头、一个静态标记字节和一份共享的收发统计：发送时写入标记，接收时校验标记不符就丢包并 <code>Slice(1)</code> 剥头。完整代码可直接对照 <code>NullPipelineStage</code> 与 <code>UnreliableSequencedPipelineStage</code> 的写法：</p>
+      <pre data-title="MarkerStage.cs（自定义 INetworkPipelineStage 完整实现）"><code class="language-csharp">using System.Runtime.InteropServices;
+using AOT;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Networking.Transport;
+using UnityEngine;
+
+// 1) 自定义参数：通过 NetworkSettings 传入标记字节
+public struct MarkerSettings : INetworkParameter
+{
+    public byte Marker;
+
+    public bool Validate()
+    {
+        if (Marker == 0)
+        {
+            Debug.LogError("MarkerSettings.Marker must be non-zero.");
+            return false;
+        }
+        return true;
+    }
+}
+
+public static class MarkerSettingsExtensions
+{
+    public static ref NetworkSettings WithMarkerSettings(ref this NetworkSettings settings, byte marker = 0x4D)
+    {
+        var p = new MarkerSettings { Marker = marker };
+        settings.AddRawParameterStruct(ref p);
+        return ref settings;
+    }
+
+    public static MarkerSettings GetMarkerSettings(ref this NetworkSettings settings)
+    {
+        if (!settings.TryGet&lt;MarkerSettings&gt;(out var p))
+            p = new MarkerSettings { Marker = 0x4D };   // 缺省值由读取方负责
+        return p;
+    }
+}
+
+// 2) Stage 本身：必须是 unmanaged 结构体
+[BurstCompile]
+public unsafe struct MarkerStage : INetworkPipelineStage
+{
+    // 静态状态只有 1 字节：注册时从 settings 读取的标记值
+    public int StaticSize =&gt; sizeof(byte);
+
+    public NetworkPipelineStage StaticInitialize(byte* staticInstanceBuffer,
+        int staticInstanceBufferLength, NetworkSettings settings)
+    {
+        var param = settings.GetMarkerSettings();
+        *staticInstanceBuffer = param.Marker;
+
+        return new NetworkPipelineStage(
+            Receive: new TransportFunctionPointer&lt;NetworkPipelineStage.ReceiveDelegate&gt;(Receive),
+            Send: new TransportFunctionPointer&lt;NetworkPipelineStage.SendDelegate&gt;(Send),
+            InitializeConnection: new TransportFunctionPointer&lt;NetworkPipelineStage.InitializeConnectionDelegate&gt;(InitializeConnection),
+            ReceiveCapacity: 0,
+            SendCapacity: 0,
+            HeaderCapacity: sizeof(byte),
+            SharedStateCapacity: sizeof(long));
+    }
+
+    [BurstCompile(DisableDirectCall = true)]
+    [MonoPInvokeCallback(typeof(NetworkPipelineStage.SendDelegate))]
+    private static int Send(ref NetworkPipelineContext ctx, ref InboundSendBuffer inboundBuffer,
+        ref NetworkPipelineStage.Requests requests, int systemHeaderSize)
+    {
+        byte marker = *ctx.staticInstanceBuffer;
+        if (!ctx.header.WriteByte(marker))
+            return (int)Error.StatusCode.NetworkPacketOverflow;
+
+        (*(long*)ctx.internalSharedProcessBuffer)++;
+        return (int)Error.StatusCode.Success;
+    }
+
+    [BurstCompile(DisableDirectCall = true)]
+    [MonoPInvokeCallback(typeof(NetworkPipelineStage.ReceiveDelegate))]
+    private static void Receive(ref NetworkPipelineContext ctx, ref InboundRecvBuffer inboundBuffer,
+        ref NetworkPipelineStage.Requests requests, int systemHeaderSize)
+    {
+        byte expected = *ctx.staticInstanceBuffer;
+        if (inboundBuffer.bufferLength &lt; 1 || inboundBuffer.buffer[0] != expected)
+        {
+            inboundBuffer = default;   // 长度不足或标记不符：丢弃，不再向上传
+            return;
+        }
+
+        inboundBuffer = inboundBuffer.Slice(1);   // 剥掉本 stage 的 1 字节头
+        (*(long*)ctx.internalSharedProcessBuffer)++;
+    }
+
+    [BurstCompile(DisableDirectCall = true)]
+    [MonoPInvokeCallback(typeof(NetworkPipelineStage.InitializeConnectionDelegate))]
+    private static void InitializeConnection(byte* staticInstanceBuffer, int staticInstanceBufferLength,
+        byte* sendProcessBuffer, int sendProcessBufferLength, byte* recvProcessBuffer, int recvProcessBufferLength,
+        byte* sharedProcessBuffer, int sharedProcessBufferLength)
+    {
+        // 驱动在调用前已把三块每连接缓冲清零（NetworkPipeline.cs L819-821）；
+        // 若需要非零初值，在这里按 *_Length 校验后写入。
+    }
+}</code></pre>
+      <div class="callout warn">
+        <p><strong>三个回调的写法不能省：</strong>源码里的所有内置 stage 都在回调上同时标注 <code>[BurstCompile(DisableDirectCall = true)]</code> 与 <code>[MonoPInvokeCallback(typeof(...))]</code>，并通过 <code>new TransportFunctionPointer&lt;...&gt;(Method)</code> 包成函数指针。<code>DisableDirectCall</code> 防止 Burst 把回调直接内联调用而破坏函数指针的 ABI；<code>MonoPInvokeCallback</code> 让 IL2CPP 正确生成反向 P/Invoke 包装。漏标在编辑器里可能没问题，到 IL2CPP 构建就会出现调用崩溃或 AOT 编译错误。</p>
+      </div>
+
+      <h2 id="register">注册、创建与使用：顺序和容量怎么算</h2>
+      <pre data-title="注册自定义 Stage 并使用（客户端 / 服务器通用）"><code class="language-csharp">using Unity.Networking.Transport;
+
+var settings = new NetworkSettings();
+settings.WithMarkerSettings(0x4D);
+settings.WithNetworkConfigParameters(maxMessageSize: 1400);
+
+using var driver = NetworkDriver.Create(settings);
+settings.Dispose();   // 驱动已深拷贝 settings，可以释放外部副本
+
+// 1) 先注册 stage：此时才调用 MarkerStage.StaticInitialize，读取 settings 并写静态缓冲
+driver.RegisterPipelineStage(new MarkerStage());
+
+// 2) 再创建 pipeline：参数是 stage 类型，按发送顺序排列
+var markerPipe = driver.CreatePipeline(typeof(MarkerStage));
+
+// 3) 最后才绑定/连接（Register 要求未 Bound；CreatePipeline 要求还没有连接）
+// 服务器：driver.Bind(...); driver.Listen();
+// 客户端：var conn = driver.Connect(...);
+
+// 4) 发送时指定 pipeline
+// var err = driver.BeginSend(markerPipe, conn, out var writer);
+// if (err &gt;= 0) { writer.WriteInt(42); err = driver.EndSend(writer); }
+
+// 5) 接收事件里的 NetworkPipeline 就是数据经过的 pipeline
+// while ((evt = conn.PopEvent(driver, out var reader, out var pipe)) != NetworkEvent.Type.Empty)
+//     if (evt == NetworkEvent.Type.Data &amp;&amp; pipe == markerPipe) { /* reader.ReadInt() */ }</code></pre>
+      <p>为什么顺序如此严格？看两个入口的前置检查就明白（<span class="src-ref">NetworkDriver.cs L801-810、L824-866</span>）：</p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3><code>RegisterPipelineStage</code></h3>
+          <p>编辑器检查：<code>!IsCreated</code> 抛 <em>“Driver must be constructed before registering pipeline stages.”</em>；<code>Bound</code> 抛 <em>“Can't register a pipeline stage after the driver is bound.”</em>。注册时把 <code>StaticSize</code> 追加到 <code>m_StaticInstanceBuffer</code> 并调用 <code>StaticInitialize</code>，同时把 <code>NetworkPipelineStageId.Get&lt;T&gt;()</code>（<code>BurstRuntime.GetHashCode64&lt;T&gt;()</code>）登记进 <code>m_StageIds</code>（<span class="src-ref">NetworkPipeline.cs L784-805</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">C</span>
+          <h3><code>CreatePipeline</code></h3>
+          <p>编辑器检查：<code>!IsCreated</code> 抛 <em>“Driver must be constructed before creating pipelines.”</em>；<code>m_NetworkStack.Connections.Count &gt; 0</code> 抛 <em>“Pipelines can't be created after establishing connections.”</em>。未知 stage 抛 <em>“Trying to create pipeline with invalid stage.”</em>；Reliable 在 Fragmentation 之前抛 <em>“Cannot create pipeline with ReliableSequenced followed by Fragmentation stage. Should reverse their order.”</em>（<span class="src-ref">NetworkPipeline.cs L863-880、L899-903</span>）。</p>
+        </div>
+      </div>
+      <p>创建 pipeline 时，处理器会遍历 stage 列表并累加容量（<span class="src-ref">NetworkPipeline.cs L889-930</span>）：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>汇总项</th><th>计算规则</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>receiveCap</code> / <code>sendCap</code> / <code>sharedCap</code></td><td>每个 stage 的对应容量先按 8 字节向上对齐：<code>(cap + 7) &amp; ~7</code>，再累加。</td><td>每个 stage 的每连接缓冲起始偏移都按这个规则排列；<code>InitializeConnection</code> 收到的也是该 stage 声明的原始长度（对齐由处理器负责）。</td></tr>
+            <tr><td><code>headerCap</code></td><td>直接累加每个 stage 的 <code>HeaderCapacity</code>，不做额外对齐。</td><td>决定发送时保留的头部总空间；发送循环会确保每个 stage 的 <code>HeaderCapacity</code> 不超过剩余空间（<span class="src-ref">L532-537</span>）。</td></tr>
+            <tr><td><code>payloadCap</code></td><td>取<strong>第一个非 0</strong> 的 <code>PayloadCapacity</code>；全为 0 则保持 0（不限制）。</td><td>例如 pipeline 里放了 <code>FragmentationPipelineStage</code>，它会声明自己的 payload 能力，从而成为整条 pipeline 的负载上限。</td></tr>
+            <tr><td>返回的 <code>NetworkPipeline</code></td><td><code>Id = m_Pipelines.Length</code>，即 1-based 编号。</td><td>Id 0 保留给 <code>NetworkPipeline.Null</code>（<code>default</code>），线缆首字节正是这个编号。超过数量上限会抛 <em>“Cannot create more than 255 pipelines on a single driver”</em>。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <p><strong>内置 stage 不需要注册：</strong><code>NetworkPipelineProcessor</code> 构造时已经依次注册了 <code>NullPipelineStage</code>、<code>FragmentationPipelineStage</code>、<code>ReliableSequencedPipelineStage</code>、<code>UnreliableSequencedPipelineStage</code>、<code>SimulatorPipelineStage</code>，以及已标记过时的 <code>SimulatorPipelineStageInSend</code>（<span class="src-ref">NetworkPipeline.cs L750-757</span>）。自定义 stage 不注册就调用 <code>CreatePipeline(typeof(MarkerStage))</code>，会在编辑器下得到“invalid stage”异常；发布版没有 Collections Checks，可能把无效索引带进后续运行期行为，所以务必在 Awake/Start 阶段一次性完成注册与创建。</p>
+      </div>
+
+      <h2 id="requests">运行期重入：Requests 如何把 stage 串进后续帧</h2>
+      <p>流水线不是“每个包只调一次就结束”。回调通过 <code>requests</code> 向处理器表达后续意图：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>标志</th><th>从哪里设置</th><th>处理器动作</th><th>源码</th></tr></thead>
+          <tbody>
+            <tr><td><code>Resume</code></td><td>发送或接收回调</td><td>把当前 stage 下标压入本次调用的 <code>resumeQ</code>；当前 stage 循环结束后，以空的 <code>inboundBuffer</code> 再次从该 stage 开始处理。接收方向用于连续吐出缓存中的后续包，发送方向用于连续发出多个重传包。</td><td><span class="src-ref">NetworkPipeline.cs L493、L655-663、L687-688、L1093、L1148-1154、L1176-1177</span></td></tr>
+            <tr><td><code>Update</code></td><td>发送回调</td><td>加入 <code>currentUpdates</code>；在后续帧 <code>InternalUpdate → UpdateSend</code> 中以空输入重跑该 stage 的发送回调。可靠 stage 的 <code>Send</code> 入口固定设置 <code>Update</code>，因此即使应用不再发送数据，也会周期性检查重传与 ACK。</td><td><span class="src-ref">L553-554、L1017-1050</span></td></tr>
+            <tr><td><code>Update</code></td><td>接收回调</td><td>登记到 <code>m_ReceiveStageNeedsUpdate</code>；下一帧 <code>UpdateReceive</code> 对仍处于 <code>Connected</code> 的连接从该 stage 继续处理（空输入）。模拟器延迟投递等需要跨帧推进的接收逻辑会用到。</td><td><span class="src-ref">L1124-1125、L1052-1069、L1178</span></td></tr>
+            <tr><td><code>SendUpdate</code></td><td>接收回调</td><td>登记到 <code>m_SendStageNeedsUpdate</code>；下一帧 <code>UpdateSend</code> 从该 stage 跑发送方向。可靠 stage 的 <code>Receive</code> 固定设置 <code>SendUpdate</code>，使收到数据后下一帧仍会触发 ACK 或重传检查。</td><td><span class="src-ref">L1127-1128、L1179</span></td></tr>
+            <tr><td><code>Error</code></td><td>发送回调</td><td>若带错误码返回，发送循环记录 <code>savedErrorCode</code>；直接发送时该负值会返回给 <code>EndSend</code>，后台 Update 发送失败则记录警告 <em>“Sending from within pipeline failed…”</em>。</td><td><span class="src-ref">L558-562、L668、L1045-1048</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout danger">
+        <p><strong>四条容易踩的坑：</strong></p>
+        <ul>
+          <li><strong>线缆格式两端必须一致：</strong><code>MarkerStage</code> 的 <code>HeaderCapacity</code> 与读写字节数要匹配；修改了头长或参数默认值，两端必须同时更新。窗口类 stage 的线缆头长度尤其依赖双方配置一致（见 4.2 节）。</li>
+          <li><strong>不要改 <code>inboundBuffer.headerPadding</code>：</strong>pipeline 发送循环在编辑器下会检查该值不变（<span class="src-ref">L566-569</span>），自定义 stage 应通过 <code>HeaderCapacity</code> 预留并在 <code>ctx.header</code> 中写头。</li>
+          <li><strong>接收时丢弃要整体清零：</strong>把 <code>inboundBuffer</code> 赋值为 <code>default</code>，否则后续 stage 或事件队列会把残留切片当有效 payload。</li>
+          <li><strong>静态状态只读：</strong><code>staticInstanceBuffer</code> 被所有连接共享；需要每连接可变状态就使用 <code>internalProcessBuffer</code> 或 <code>internalSharedProcessBuffer</code>，否则并发连接会互相覆盖。</li>
+        </ul>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>5.1 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>下列哪个成员<strong>不属于</strong> <code>INetworkInterface</code>？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span><code>Initialize(ref NetworkSettings, ref int packetPadding)</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span><code>ScheduleReceive(ref ReceiveJobArguments, JobHandle)</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span><code>StaticInitialize(byte*, int, NetworkSettings)</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span><code>LocalEndpoint</code></button>
+          </div>
+          <div class="quiz-explain" hidden><code>StaticInitialize</code> 属于 <code>INetworkPipelineStage</code>；<code>INetworkInterface</code> 的成员是 <code>LocalEndpoint</code>、<code>Initialize</code>、<code>ScheduleReceive</code>、<code>ScheduleSend</code>、<code>Bind</code>、<code>Listen</code>、<code>Dispose</code>。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>要注册并使用自定义 <code>MarkerStage</code>，下面哪种顺序正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span><code>Bind</code> → <code>RegisterPipelineStage</code> → <code>CreatePipeline</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span><code>NetworkDriver.Create</code> → <code>RegisterPipelineStage</code> → <code>CreatePipeline</code> → <code>Bind / Connect</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span><code>CreatePipeline</code> → <code>NetworkDriver.Create</code> → <code>RegisterPipelineStage</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>在连接建立后随时 <code>RegisterPipelineStage</code> 即可，不限制时机</button>
+          </div>
+          <div class="quiz-explain" hidden><code>RegisterPipelineStage</code> 要求驱动已创建且未 <code>Bound</code>；<code>CreatePipeline</code> 要求驱动已创建且 <code>Connections.Count == 0</code>。因此必须在创建驱动之后、绑定/连接之前完成。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>某自定义 stage 的发送回调处理完一个包后设置 <code>requests |= Requests.Resume</code>，会发生什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>当前 stage 被压入本次调用的 <code>resumeQ</code>，本轮 stage 循环结束后以空输入立即重入发送回调（可用于连续发出多个重传包）</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>驱动被销毁并重新创建 socket</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>该包被丢弃，不再发送</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>回调会阻塞等待下一帧，期间 CPU 忙等</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ProcessSendStage</code> 检查到 <code>Resume</code> 后执行 <code>resumeQ.Add(startStage)</code>；外层循环发现队列未空时取出 stage 下标并设置 <code>inboundBuffer = default</code> 再跑一遍。接收方向逻辑相同（<span class="src-ref">NetworkPipeline.cs L655-663、L687-688</span>）。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>关于 <code>RegisterPipelineStage</code> 的静态缓冲与 <code>CreatePipeline</code> 的容量汇总，哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span><code>StaticSize</code> 声明的是每条连接各自一份的缓冲大小</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span><code>StaticSize</code> 是全部连接共享的只读配置区（16 字节对齐）；pipeline 的 <code>payloadCapacity</code> 取第一个非 0 的 stage 声明值，未知 stage 或 Reliable 后接 Fragmentation 都会在编辑器下抛异常</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>pipeline 的 <code>headerCapacity</code> 是各 stage 头容量的最大值，不是总和</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>常用 <code>ReceiveCapacity</code> / <code>SendCapacity</code> 不会按 8 字节对齐，直接原样累加</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">NetworkPipeline.cs L786-804</span>：<code>StaticSize</code> 从 <code>m_StaticInstanceBuffer</code> 划出并按 16 对齐；L907-914：收/发/共享容量各自按 8 字节向上对齐后累加，头部直接求和，<code>payloadCap</code> 取首个非 0。L863-880、L899-903 为校验。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch4-udp-interface.html"><span class="pg-dir">← 上一节</span><span class="pg-title">4.3 UDPNetworkInterface 与 Baselib</span></a>
+      <a class="next" href="ch5-samples.html"><span class="pg-dir">下一节 →</span><span class="pg-title">5.2 官方示例源码剖析</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

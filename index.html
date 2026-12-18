@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unity Transport 2.7.5 源码研读 · 从 UDP 到可靠流水线</title>
+<meta name="description" content="循序渐进的 Unity Transport 2.7.5 源码研读站点：UDP 基础、数据结构与内存布局、ScheduleUpdate 生命周期、ReliableSequenced 协议、UDP/Baselib 接口、自定义 Stage 与官方示例剖析，附 7 个可交互实验。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="index">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><span class="current">首页 · 学习地图</span></nav>
+
+      <section class="hero">
+        <div class="hero-badges">
+          <span class="badge"><i></i>com.unity.transport 2.7.5</span>
+          <span class="badge purple"><i></i>Unity 2022.3 基线</span>
+          <span class="badge amber"><i></i>逐行源码证据</span>
+        </div>
+        <h1>从 UDP 数据报出发，读懂 <span class="grad">Unity Transport</span> 的每一层</h1>
+        <p class="lead">这不是一份 API 速查表，而是一条从“为什么 UDP 不可靠”到“<code>ReliableSequencedPipelineStage</code> 怎样用 ACK 掩码与滑动窗口补上可靠性”，再到“如何自己写一个 <code>INetworkPipelineStage</code>”的完整阅读路径。每一节都先给结论，再给源码推理与实现细节，最后指出容易踩的坑。</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="ch1-udp.html">从第 1 章开始 →</a>
+          <a class="btn" href="#site-map">查看 13 页学习地图</a>
+          <a class="btn ghost" href="ch1-udp.html#demo-udp">直接玩 UDP 实验台</a>
+        </div>
+        <div class="url-box">
+          <span class="label">在线访问</span>
+          <a href="https://aqlian.github.io/unity-transport-guide/">https://aqlian.github.io/unity-transport-guide/</a>
+          <span class="label">·</span>
+          <span class="label">站点源码</span>
+          <a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">github.com/AQLian/unity-transport-guide</a>
+        </div>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="v">2.7.5</div><div class="k">源码基线版本</div></div>
+          <div class="hero-stat"><div class="v">13</div><div class="k">循序渐进页面</div></div>
+          <div class="hero-stat"><div class="v">7</div><div class="k">可交互实验</div></div>
+          <div class="hero-stat"><div class="v">0</div><div class="k">外部脚本 / 字体依赖</div></div>
+        </div>
+      </section>
+
+      <div class="callout conclusion">
+        <p><strong>一句话总览：</strong>Unity Transport 用 <code>NetworkDriver</code> 把“无连接的 UDP 数据报”包装成可靠的连接抽象；<code>NetworkStack</code> 负责连接生命周期与收发调度，<code>NetworkPipeline</code> 在收发路径上以可插拔 stage 的形式叠加分片、保序、重传与模拟网络损伤，<code>PacketsQueue</code> 则用 64 字节对齐的预分配内存池承载所有数据包。</p>
+      </div>
+
+      <h2 id="roadmap">学习路线：五步闭环</h2>
+      <p>整站按照“问题 → 数据结构 → 运行流程 → 自己实现 → 对照官方示例”的顺序组织。建议第一次顺着侧栏从上往下读；已经熟悉概念后，可以直接跳到需要的实验或页面。</p>
+      <div class="flow">
+        <div class="flow-node"><div class="fn-k">STEP 01 · ch1</div><div class="fn-t">UDP 基础</div><div class="fn-d">数据报边界、端口、丢包/乱序/重复，为什么需要上层协议。</div></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><div class="fn-k">STEP 02 · ch2–ch3</div><div class="fn-t">总览与数据结构</div><div class="fn-d">NetworkDriver / NetworkStack / Pipeline；连接槽位、端点、PacketsQueue 内存池。</div></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><div class="fn-k">STEP 03 · ch4</div><div class="fn-t">运行原理</div><div class="fn-d">ScheduleUpdate 生命周期、ReliableSequenced 协议、UDPNetworkInterface / Baselib。</div></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><div class="fn-k">STEP 04 · ch5</div><div class="fn-t">接口与示例</div><div class="fn-d">INetworkInterface / 自定义 Stage / 参数扩展；官方四个示例源码剖析。</div></div>
+      </div>
+
+      <h2 id="site-map">13 页学习地图</h2>
+      <div class="grid cols-2">
+        <a class="chapter-card" href="ch1-udp.html">
+          <span class="ch-num">1</span>
+          <span>
+            <h3>UDP 数据报模型</h3>
+            <p>从 UDP 头部、端口、校验和到“尽力而为”的语义；对照 UTP 为什么把连接状态放在用户态。附 UDP 数据报实验台。</p>
+            <span class="ch-tags"><span class="tag cyan">UDP</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch2-overview.html">
+          <span class="ch-num">2</span>
+          <span>
+            <h3>NetworkDriver 与 NetworkStack</h3>
+            <p>驱动对外 API 与内部分层；<code>InitializeForSettings</code> 的真实加层顺序，以及接口、TLS、Relay、模拟器如何改变栈。附栈配置查看器。</p>
+            <span class="ch-tags"><span class="tag cyan">总览</span><span class="tag purple">分层</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch2-pipelines.html">
+          <span class="ch-num">2.2</span>
+          <span>
+            <h3>Pipeline 流水线体系</h3>
+            <p><code>INetworkPipelineStage</code>、函数指针、静态/共享/收发缓冲，以及内置 stage 的注册与合法性校验。附 Pipeline 组装器。</p>
+            <span class="ch-tags"><span class="tag purple">Pipeline</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch3-data.html">
+          <span class="ch-num">3.1</span>
+          <span>
+            <h3>连接与端点数据结构</h3>
+            <p><code>ConnectionId</code> 为什么带版本号，<code>ConnectionToken</code> 如何做 UDP 解复用，<code>NetworkEndpoint</code> 的 64 字节布局与槽位复用。</p>
+            <span class="ch-tags"><span class="tag cyan">数据结构</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch3-queues.html">
+          <span class="ch-num">3.2</span>
+          <span>
+            <h3>PacketsQueue 与内存布局</h3>
+            <p>预分配池、64 字节缓存行步长、Metadata 紧贴 Payload、Endpoint 独立池、原子 FreeList 与切片式 <code>PacketProcessor</code>。</p>
+            <span class="ch-tags"><span class="tag cyan">内存</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch3-params.html">
+          <span class="ch-num">3.3</span>
+          <span>
+            <h3>NetworkSettings 与参数</h3>
+            <p>无装箱的参数容器、<code>AddRawParameterStruct</code> 的哈希存储与校验，<code>NetworkConfigParameter</code> 默认值，以及模拟器与可靠层参数。</p>
+            <span class="ch-tags"><span class="tag purple">配置</span><span class="tag cyan">默认值</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch4-loop.html">
+          <span class="ch-num">4.1</span>
+          <span>
+            <h3>ScheduleUpdate 生命周期</h3>
+            <p>一次更新里 <code>UpdateJob</code>、<code>ScheduleReceive</code>、<code>ScheduleSend</code> 的串行顺序；TopLayer 如何分流 pipeline 包与普通事件；时间补偿。</p>
+            <span class="ch-tags"><span class="tag purple">Job</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch4-reliable.html">
+          <span class="ch-num">4.2</span>
+          <span>
+            <h3>ReliableSequenced 协议实现</h3>
+            <p>8 字节头 + ACK 掩码、32 默认窗口、RTT/RTO 估计、乱序缓存、重复检测、重传调度与 <code>Requests.Update</code>。附窗口模拟器。</p>
+            <span class="ch-tags"><span class="tag cyan">可靠协议</span><span class="tag amber">交互实验</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch4-udp-interface.html">
+          <span class="ch-num">4.3</span>
+          <span>
+            <h3>UDPNetworkInterface 与 Baselib</h3>
+            <p>真正的 socket 在哪里创建；发送时 endpoint 编码与批处理，接收时 <code>ScheduleReceive</code>；socket 状态机与失效重建。</p>
+            <span class="ch-tags"><span class="tag cyan">UDP</span><span class="tag purple">Baselib</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch5-interfaces.html">
+          <span class="ch-num">5.1</span>
+          <span>
+            <h3>扩展接口与自定义 Stage</h3>
+            <p><code>INetworkInterface</code> 与 <code>INetworkPipelineStage</code> 的职责边界；从零写一个可编译的 <code>MarkerStage</code>，并完成参数扩展与注册。</p>
+            <span class="ch-tags"><span class="tag purple">编码接口</span><span class="tag cyan">模板</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="ch5-samples.html">
+          <span class="ch-num">5.2</span>
+          <span>
+            <h3>示例源码剖析</h3>
+            <p>SimpleClientServer、JobifiedClientServer、Ping、CrossPlay 四个官方示例的骨架、调度方式与关键差异，串起前面所有概念。</p>
+            <span class="ch-tags"><span class="tag cyan">示例</span><span class="tag amber">对照</span></span>
+          </span>
+        </a>
+        <a class="chapter-card" href="appendix.html">
+          <span class="ch-num">A</span>
+          <span>
+            <h3>源码地图 · 术语 · 自测</h3>
+            <p>按文件索引全站引用的源码位置、常见错误码、术语表、FAQ 与综合自测题，方便复习和查阅。</p>
+            <span class="ch-tags"><span class="tag purple">索引</span><span class="tag cyan">自测</span></span>
+          </span>
+        </a>
+      </div>
+
+      <h2 id="demos">交互实验一览</h2>
+      <p>所有实验都在浏览器本地运行，不发送任何数据到服务器，也不依赖外部库。它们不是装饰，而是把对应章节的核心机制做成可操作的模型：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>实验</th><th>所在页面</th><th>你会亲手验证什么</th></tr></thead>
+          <tbody>
+            <tr><td><strong>UDP 数据报实验台</strong></td><td><a href="ch1-udp.html#demo-udp">1.1 UDP 基础</a></td><td>开关丢包、乱序、重复，观察到达顺序与序号空洞，理解 UDP 只保留消息边界。</td></tr>
+            <tr><td><strong>栈配置查看器</strong></td><td><a href="ch2-overview.html#demo-stack">2.1 驱动与栈总览</a></td><td>切换 UDP / TCP+TLS / WebSocket+TLS 与模拟器层，查看添加顺序、发送方向、接收方向。</td></tr>
+            <tr><td><strong>Pipeline 组装器</strong></td><td><a href="ch2-pipelines.html#demo-pipeline">2.2 Pipeline 深入</a></td><td>增删、移动 stage，实时计算累计 HeaderCapacity，触发 <code>Reliable → Fragmentation</code> 非法组合。</td></tr>
+            <tr><td><strong>连接槽位复用</strong></td><td><a href="ch3-data.html#demo-slot">3.1 连接与端点</a></td><td>断开 A、连接 C 后观察槽位 0 复用且 Version 1→2；用旧 A 句柄发送被拒。</td></tr>
+            <tr><td><strong>内存布局检视器</strong></td><td><a href="ch3-queues.html#demo-memory">3.2 PacketsQueue</a></td><td>调整 capacity 与 payloadSize，看 64B 对齐步长、Padding、Payload 池与 Endpoint 池如何变化。</td></tr>
+            <tr><td><strong>Reliable 窗口模拟器</strong></td><td><a href="ch4-reliable.html#demo-reliable">4.2 ReliableSequenced</a></td><td>逐步观察 3 丢包、4/5 乱序缓存、重传 3 后连续交付到 5，再看 6–8 到达交付到 8。</td></tr>
+            <tr><td><strong>ScheduleUpdate 单帧推演</strong></td><td><a href="ch4-loop.html#demo-loop">4.1 ScheduleUpdate</a></td><td>逐节点点击，核对一次更新中清理事件、InternalUpdate、自底向上收包、自顶向下发包的先后。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="how-to-read">怎么读：每个结论都能回到源码</h2>
+      <div class="callout reasoning">
+        <p>页面里的 <span class="src-ref">Runtime/NetworkDriver.cs L714-735</span> 这类标记表示“此结论可在此文件的对应行核对”。源码基线是本地 <code>com.unity.transport</code> 包的 <strong>2.7.5</strong> 版本（Unity 2022.3），依赖为 <code>com.unity.collections 2.2.1</code>、<code>com.unity.burst 1.8.24</code>、<code>com.unity.mathematics 1.3.2</code>。不同小版本行号可能偏移，请以内容和符号名为准。</p>
+      </div>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">01</span>
+          <h3>先建立心智模型</h3>
+          <p>先看每一页开头的“结论”提示框，用一句话抓住机制；再去读示意图和源码证据，最后用交互实验验证直觉。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">02</span>
+          <h3>区分两层“分层”</h3>
+          <p><code>NetworkStack</code> 的 layer 负责连接生命周期与底层收发；<code>NetworkPipeline</code> 的 stage 是每条 pipeline 内的可插拔变换，两者不是同一个数组。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">03</span>
+          <h3>带着限制读 API</h3>
+          <p>很多行为是刻意约束：pipeline 必须在连接前创建、stage 必须在 Bind 前注册、Reliable 必须在 Fragmentation 之后。先理解约束，再写代码。</p>
+        </div>
+      </div>
+
+      <h2 id="baseline">版本基线、范围与部署</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>项目</th><th>值</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>源码包</td><td class="mono">com.unity.transport 2.7.5</td><td>目标 Unity 2022.3；本站在本地源码上逐段核对。</td></tr>
+            <tr><td>依赖</td><td class="mono">collections 2.2.1 · burst 1.8.24 · mathematics 1.3.2</td><td>Native 容器、Burst 编译与函数指针、数学与对齐工具。</td></tr>
+            <tr><td>覆盖范围</td><td>UDP 基础 → 数据结构 → 内存 → 调度 → 可靠协议 → 接口扩展 → 官方示例</td><td>TLS / Relay 只在与栈结构相关处出现；不展开 Netcode for GameObjects / Entities 上层框架。</td></tr>
+            <tr><td>在线站点</td><td><a href="https://aqlian.github.io/unity-transport-guide/">aqlian.github.io/unity-transport-guide</a></td><td>GitHub Pages 静态托管，主分支根目录发布，无构建步骤。</td></tr>
+            <tr><td>站点源码</td><td><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">github.com/AQLian/unity-transport-guide</a></td><td>纯 HTML / CSS / JS，可直接下载离线打开。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <p>阅读提示：按 <kbd>/</kbd> 可以聚焦顶部的章节搜索，输入“可靠”“内存”“stage”等关键词即可过滤左侧目录；移动端用左上角菜单打开导航，每页顶部还有可折叠的“本页目录”。</p>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <span class="pg-placeholder"></span>
+      <a class="next" href="ch1-udp.html"><span class="pg-dir">下一章 →</span><span class="pg-title">第 1 章 · UDP 数据报模型</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

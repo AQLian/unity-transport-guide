@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.1 NetworkDriver 与 NetworkStack · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="NetworkDriver 与 NetworkStack 源码总览：驱动对外 API、Create 流程、InitializeForSettings 的分层顺序、UDP/TCP/WebSocket/TLS/Relay/模拟器如何改变栈，附栈配置查看器。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch2-overview">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="index.html#site-map">第 2 章 · 驱动与栈总览</a><span class="sep">/</span><span class="current">2.1 NetworkDriver 与 NetworkStack</span></nav>
+      <div class="page-kicker">第 2 章 · 总览</div>
+      <h1>NetworkDriver 是对外门面，NetworkStack 是内部分层流水线</h1>
+      <p class="lead"><code>NetworkDriver</code> 提供连接、收发、事件与调度 API；真正把 UDP/TCP/WebSocket 接口、TLS、Relay、模拟器、连接握手和事件分发拼起来的，是内部的 <code>NetworkStack</code>。看懂 <code>InitializeForSettings</code> 的加层顺序，就拿到了整张源码地图。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">2.1 / 5.1 内容页</span>
+        <span class="meta-pill">NetworkDriver</span>
+        <span class="meta-pill">NetworkStack</span>
+        <span class="meta-pill">分层顺序</span>
+        <span class="meta-pill mono">~14 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong><code>NetworkDriver</code> 是值类型门面（struct），持有 <code>NetworkStack</code>、<code>NetworkPipelineProcessor</code>、事件队列、连接列表和收发队列。创建驱动时 <code>Create&lt;N&gt;</code> 先构造 <code>NetworkStack</code>：底层永远是 <code>BottomLayer → NetworkInterfaceLayer&lt;N&gt;</code> 并立即 <code>CreateQueues</code>；随后按配置追加分析层、流/TLS/WebSocket 适配、模拟器、DTLS、Relay，最上面固定是 <code>SimpleConnectionLayer → TopLayer</code>。发送方向自顶向下，接收方向自底向上。</p>
+      </div>
+
+      <h2 id="demo-stack">动手实验：栈配置查看器</h2>
+      <p>切换网络接口、TLS 与模拟器层，查看 <code>NetworkStack</code> 最终保存的层列表（索引 0 在最底），以及每一层在发送与接收方向上的先后顺序。注意模拟器层出现的位置，以及 TLS 在不同接口下的不同落点。</p>
+      <div class="demo" data-demo="stack-viewer"></div>
+      <p class="demo-note">实验按 <span class="src-ref">Runtime/NetworkStack.cs L143-213</span> 的真实添加顺序建模；参数来自 <code>NetworkSettings</code> 中是否包含对应参数结构。模拟器层的语义见 <span class="src-ref">Runtime/Layers/SimulatorLayer.cs L280-347</span>。</p>
+
+      <h2 id="facade">NetworkDriver 对外提供什么</h2>
+      <p>把 <code>NetworkDriver</code> 的公开成员按职责分组，会比逐个读 API 文档清晰得多：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>职责</th><th>API</th><th>源码位置</th></tr></thead>
+          <tbody>
+            <tr><td>创建与配置</td><td><code>NetworkDriver.Create()</code>、<code>Create&lt;N&gt;(N)</code>、<code>Create(NetworkSettings)</code>、<code>Dispose()</code></td><td><span class="src-ref">NetworkDriver.cs L503-582</span>、<span class="src-ref">L617-637</span></td></tr>
+            <tr><td>绑定与监听</td><td><code>Bind(NetworkEndpoint)</code>、<code>Listen()</code>、<code>GetLocalEndpoint()</code></td><td><span class="src-ref">NetworkDriver.cs L882-953</span>、<span class="src-ref">L1472-1475</span></td></tr>
+            <tr><td>连接管理</td><td><code>Connect(endpoint)</code>、<code>Accept()</code>、<code>Disconnect(conn)</code>、<code>GetConnectionState(conn)</code></td><td><span class="src-ref">NetworkDriver.cs L305-330</span>、<span class="src-ref">L1320-1389</span></td></tr>
+            <tr><td>每帧调度</td><td><code>ScheduleUpdate(JobHandle)</code>、<code>ScheduleFlushSend(JobHandle)</code></td><td><span class="src-ref">NetworkDriver.cs L714-748</span></td></tr>
+            <tr><td>Pipeline 管理</td><td><code>RegisterPipelineStage&lt;T&gt;()</code>、<code>CreatePipeline(...)</code>、<code>MaxHeaderSize(pipe)</code></td><td><span class="src-ref">NetworkDriver.cs L801-866</span>、<span class="src-ref">L1481-1484</span></td></tr>
+            <tr><td>发送</td><td><code>BeginSend(conn/pipeline, conn, out writer, requiredPayloadSize)</code> 与 <code>EndSend(writer)</code></td><td><span class="src-ref">NetworkDriver.cs L118-217</span></td></tr>
+            <tr><td>事件</td><td><code>PopEvent(conn, out reader, out pipeline)</code>、<code>PopEventForConnection(...)</code></td><td><span class="src-ref">NetworkDriver.cs L990-1060 附近</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>注意 <code>NetworkDriver</code> 是值类型包装了指向非托管状态的句柄。拷贝一份 <code>NetworkDriver</code> 值不会创建第二个驱动；<code>NetworkDriver.Concurrent</code>（通过 <code>ToConcurrent()</code> 得到）和调度到 Job 里的副本，最终都操作同一份共享状态。</p>
+
+      <h2 id="create">NetworkDriver.Create 做了什么</h2>
+      <p>无参 <code>NetworkDriver.Create()</code> 默认使用 <code>UDPNetworkInterface</code>。泛型版本允许指定 <code>TCPNetworkInterface</code>、<code>WebSocketNetworkInterface</code> 或自定义 <code>INetworkInterface</code>。核心步骤可以概括为：</p>
+      <pre data-title="Runtime/NetworkDriver.cs L503-582（摘录与意译）"><code class="language-csharp">public static NetworkDriver Create&lt;N&gt;(N networkInterface, NetworkSettings settings = default)
+    where N : unmanaged, INetworkInterface
+{
+    // 1. 设置网络接口的默认值（若调用方没给）
+    // 2. 检查 Relay 参数与接口类型是否匹配
+    //    例：Relay 选 IPC 接口会抛 ArgumentException
+    // 3. 把 settings 拷贝成 Persistent 版本，避免依赖调用方栈上内存
+    // 4. 对旧 BaselibNetworkParameter 做兼容映射（必要时覆盖队列容量）
+    // 5. 构造 NetworkStack：
+    NetworkStack.InitializeForSettings(out var stack, ref networkInterface, ref persistentSettings,
+                                       out var sendQueue, out var receiveQueue);
+    // 6. 创建 Pipeline 处理器与收发器
+    var pipelineProcessor = new NetworkPipelineProcessor(persistentSettings, stack.PacketPadding);
+    // 7. 初始化 driver 状态：LastUpdateTime、Bound = false、Listening = false 等
+    return driver;
+}</code></pre>
+      <p>真正的层组装发生在 <code>NetworkStack.InitializeForSettings</code>（<span class="src-ref">NetworkStack.cs L143-213</span>）。这里有三个细节值得先记住：</p>
+      <ul>
+        <li><strong><code>CreateQueues</code> 发生在接口层加入之后、Analytics/其他层加入之前：</strong>它把发送队列和接收队列从接口实例中取出/写回，并让 <code>NetworkInterfaceLayer&lt;N&gt;</code> 持有正确副本（源码 L154-158）。</li>
+        <li><strong>层列表索引 0 是最底层：</strong>所有 <code>AddLayer</code> 按“从低到高”追加。因此数组顺序不是发送顺序，发送要逆序走。</li>
+        <li><strong>WebGL 有平台裁剪：</strong>TCP/WebSocket 的流适配层与 DTLS 层都在 <code>#if !UNITY_WEBGL || UNITY_EDITOR</code> 内；WebGL 构建里 WebSocket 本身交给浏览器。</li>
+      </ul>
+
+      <h2 id="order">InitializeForSettings：真实加层顺序</h2>
+      <p>下面按照源码的添加先后列出（也就是从底层到顶层）。括号内是触发条件：</p>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row direction-bottom"><span class="l-idx">最后</span><span class="l-name">TopLayer</span><span class="l-tag">固定 · 事件分流与收发汇总</span></div>
+          <div class="layer-row"><span class="l-idx">↑</span><span class="l-name">SimpleConnectionLayer</span><span class="l-tag">固定 · 握手/心跳/MTU</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">RelayLayer</span><span class="l-tag">存在 RelayNetworkParameter · IPC 接口冲突抛异常</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">DTLSLayer</span><span class="l-tag">非 TCP/WebSocket 且 isSecure · 仅非 WebGL/Editor</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">SimulatorLayer</span><span class="l-tag">存在 NetworkSimulatorParameter</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">WebSocketLayer / StreamToDatagramLayer</span><span class="l-tag">TCP 或 WebSocket 接口 · 仅非 WebGL/Editor</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">TLSLayer</span><span class="l-tag">上述 TCP/WebSocket 分支内且 isSecure</span></div>
+          <div class="layer-row optional"><span class="l-idx">↑</span><span class="l-name">StreamSegmentationLayer</span><span class="l-tag">存在 StreamSegmentationParameter（调试分片）</span></div>
+          <div class="layer-row"><span class="l-idx">↑</span><span class="l-name">AnalyticsLayer</span><span class="l-tag">固定 · 统计与“实际发送大小”估算</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">↑</span><span class="l-name">NetworkInterfaceLayer&lt;N&gt;</span><span class="l-tag">固定 · 包装 INetworkInterface</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">0</span><span class="l-name">BottomLayer</span><span class="l-tag">固定 · 栈底哨兵</span></div>
+        </div>
+        <div class="diagram-caption">图 2-1　NetworkStack 层列表（从顶层到底层展示；数组索引 0 在最下方）。</div>
+      </div>
+      <p class="demo-note">上表自上而下是从顶层到底层；这与 <code>m_Layers</code> 数组索引相反。源码中的实际添加顺序是：BottomLayer → NetworkInterfaceLayer&lt;N&gt; → CreateQueues → AnalyticsLayer → [流/TLS/WS 适配] → SimulatorLayer → DTLSLayer → RelayLayer → SimpleConnectionLayer → TopLayer。</p>
+
+      <div class="callout reasoning">
+        <p><strong>为什么 <code>isSecure</code> 有两种来源？</strong>源码 L164-168 显示：若存在 <code>RelayNetworkParameter</code>，是否加密取 Relay 服务器数据中的 <code>ServerData.IsSecure == 1</code>；否则检查 <code>SecureNetworkProtocolParameter</code> 是否存在。这是为了在 Relay 场景下由 Relay 参数统一决定是否叠加 DTLS/TLS，而不是让调用方重复配置两层安全参数。</p>
+        <p><strong>为什么 SimulatorLayer 的位置很关键？</strong>它被加在流适配层之后、DTLS 之前（L192-201）。<code>SimulatorLayer</code> 模拟的是数据报级别的延迟、抖动、丢包与乱序，必须位于可靠流适配（TLS/StreamToDatagram/WebSocket）之下；而 pipeline 里的 <code>SimulatorPipelineStage</code> 是另一回事——它挂在某条 pipeline 内部，用于逐 pipeline 模拟损伤。</p>
+      </div>
+
+      <h2 id="two-layering">两套“分层”不要混淆</h2>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">栈</span>
+          <h3>NetworkStack 的 Layer</h3>
+          <p>整个驱动只有一条栈，负责把数据报从真实接口送到连接层，再送到事件队列。每层实现 <code>INetworkLayer</code>，可以改连接列表、加包填充字节、调度收发 Job。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">管</span>
+          <h3>NetworkPipeline 的 Stage</h3>
+          <p>每条 pipeline 是一条可插拔变换链，挂在应用数据与连接层之间。驱动可以创建多条 pipeline（最多 255 条），每条有各自的 stage 顺序、头部容量与状态。</p>
+        </div>
+      </div>
+      <p>它们通过一个字节衔接：<code>TopLayer</code> 在收到包时先读出的 pipeline id（值 0 表示无 pipeline 直通），再交给 <code>NetworkPipelineProcessor</code>。这个衔接点将在 <a href="ch4-loop.html">第 4.1 节</a> 与 <a href="ch4-reliable.html">第 4.2 节</a> 展开；pipeline 本身的注册与容量计算见下一页 <a href="ch2-pipelines.html">2.2 Pipeline 流水线体系</a>。</p>
+
+      <h2 id="lifecycle">一帧的生命周期速览</h2>
+      <p><code>NetworkDriver.ScheduleUpdate(dep)</code> 是所有行为的入口（<span class="src-ref">NetworkDriver.cs L714-735</span>）。它的结构比想象中短：</p>
+      <pre data-title="Runtime/NetworkDriver.cs L714-735（结构速览）"><code class="language-csharp">public JobHandle ScheduleUpdate(JobHandle dep = default)
+{
+    UpdateLastUpdateTime();                  // 同步更新 LastUpdateTime（含帧时间钳制）
+    JobHandle handle = default;
+
+    if (Bound)
+    {
+        // 即使还没有连接，也要推进更新：清事件队列、UpdateRecv/UpdateSend
+        handle = UpdateJob.Schedule(dep);
+        // 接收方向：自底向上调度，依赖 UpdateJob
+        var receiveHandle = m_NetworkStack.ScheduleReceive(
+            ref this, LastUpdateTime, handle);
+        // 发送方向：自顶向下调度，依赖接收/接口发回的结果
+        var sendHandle = m_NetworkStack.ScheduleSend(
+            ref this, LastUpdateTime, receiveHandle);
+        // 接收器完成事件分发，最后把 sendHandle 作为结果返回
+        ...
+    }
+    else
+    {
+        handle = UpdateJob.Schedule(dep);
+    }
+
+    return handle;
+}</code></pre>
+      <div class="callout warn">
+        <p><strong>未 Bind 的驱动：</strong><code>ScheduleUpdate</code> 只调度 <code>UpdateJob</code>。这也是为什么服务器在 <code>Bind</code> 失败后继续跑循环，客户端连接永远得不到任何推进。客户端不调用 <code>Bind</code> 却是 <code>Bound</code> 的吗？会：<code>Connect</code> 会确保驱动完成绑定/初始化路径，但手动使用底层 <code>INetworkInterface</code> 时仍需注意 <code>Bound</code> 标志。</p>
+      </div>
+
+      <h2 id="code">最小服务端 / 客户端骨架</h2>
+      <p>这里先给出能串起本章概念的代码骨架；每个 API 的返回值都要检查，因为 <code>Bind</code> / <code>Listen</code> / <code>BeginSend</code> 都用负数表示失败：</p>
+      <pre data-title="最小服务端骨架"><code class="language-csharp">using Unity.Collections;
+using Unity.Jobs;
+using Unity.Networking.Transport;
+
+var settings = new NetworkSettings();
+settings.WithNetworkConfigParameters(
+    connectTimeoutMS: 1000,
+    maxConnectAttempts: 60,
+    disconnectTimeoutMS: 30000,
+    heartbeatTimeoutMS: 500,
+    reconnectionTimeoutMS: 2000,
+    maxFrameTimeMS: 0,
+    fixedFrameTimeMS: 0,
+    receiveQueueCapacity: 512,
+    sendQueueCapacity: 512,
+    performPathMtuDiscovery: false);
+
+using var driver = NetworkDriver.Create(settings);
+var endpoint = NetworkEndpoint.AnyIpv4.WithPort(7777);
+if (driver.Bind(endpoint) != 0)
+{
+    UnityEngine.Debug.LogError("Bind failed");
+    return;
+}
+if (driver.Listen() != 0)
+{
+    UnityEngine.Debug.LogError("Listen failed");
+    return;
+}
+
+var connections = new NativeList&lt;NetworkConnection&gt;(16, Allocator.Persistent);
+// 每帧：driver.ScheduleUpdate().Complete();
+// 然后 Accept() 新连接、对已有连接 PopEventForConnection 处理事件。</code></pre>
+      <p>注意：<code>NetworkDriver.Create(settings)</code> 会接管 settings。驱动销毁时应配合 <code>using</code> 或显式 <code>Dispose()</code>；所有已调度的 Job 必须先 <code>Complete()</code> 再释放驱动与 Native 容器，否则会触发安全系统报错或释放后使用。</p>
+
+      <h2 id="constraints">创建顺序上的硬约束</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>操作</th><th>前置条件</th><th>违反时源码行为</th></tr></thead>
+          <tbody>
+            <tr><td><code>RegisterPipelineStage&lt;T&gt;()</code></td><td>驱动已创建且尚未 <code>Bind</code></td><td>抛 <code>InvalidOperationException</code>，消息分别为“Driver must be constructed before registering pipeline stages.”或“Can't register a pipeline stage after the driver is bound.”（<span class="src-ref">NetworkDriver.cs L801-810</span>）</td></tr>
+            <tr><td><code>CreatePipeline(...)</code></td><td>驱动已创建且 <code>Connections.Count == 0</code></td><td>抛 <code>InvalidOperationException("Pipelines can't be created after establishing connections.")</code>（<span class="src-ref">NetworkDriver.cs L824-836</span>）</td></tr>
+            <tr><td><code>Bind</code></td><td>尚未绑定、尚未有连接</td><td>由 <code>NetworkDriver</code> 状态检查返回错误码或记录错误（<span class="src-ref">NetworkDriver.cs L882-913</span>）</td></tr>
+            <tr><td><code>Listen</code></td><td>已成功 <code>Bind</code>；WebGL 浏览器端不能监听 WebSocket</td><td>未绑定返回 <code>-1</code>；WebGL 下对 WebSocket 调用会抛异常“Web browsers do not support listening for new WebSocket connections.”（<span class="src-ref">NetworkDriver.cs L923-953</span>）</td></tr>
+            <tr><td>使用 Relay 绑定</td><td>绑定端点端口应为 0</td><td>端口非 0 时给出警告“When using Unity Relay, NetworkDriver should be bound to 0.0.0.0:0...”（<span class="src-ref">NetworkDriver.cs L882-913</span>）</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>2.1 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>默认栈中最底层与最顶层分别是谁？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span><code>BottomLayer</code> 与 <code>TopLayer</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span><code>SimpleConnectionLayer</code> 与 <code>UDPNetworkInterface</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span><code>NetworkPipelineProcessor</code> 与 <code>ReliableSequenced</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span><code>AnalyticsLayer</code> 与 <code>TopLayer</code></button>
+          </div>
+          <div class="quiz-explain" hidden>InitializeForSettings 首先加入 BottomLayer，最后加入 TopLayer（NetworkStack.cs L151、L212）。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>使用 TCP 接口并开启 TLS 时，<code>NetworkStack</code> 会加入哪些流适配层？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>只有 <code>TLSLayer</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span><code>TLSLayer</code> 与 <code>StreamToDatagramLayer</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span><code>WebSocketLayer</code> 与 <code>DTLSLayer</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span><code>RelayLayer</code> 与 <code>StreamSegmentationLayer</code></button>
+          </div>
+          <div class="quiz-explain" hidden>TCP 是字节流，需要 <code>StreamToDatagramLayer</code> 转成数据报语义；开启安全时先加 <code>TLSLayer</code>（NetworkStack.cs L170-190）。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>哪一项是“创建 pipeline 的时机”约束？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>必须在第一次 <code>ScheduleUpdate</code> 之后</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>必须在建立任何连接之前</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>只能在 <code>Listen</code> 之后</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>随时可以，包括连接已建立后</button>
+          </div>
+          <div class="quiz-explain" hidden><code>CreatePipeline</code> 检查 <code>Connections.Count == 0</code>，否则抛“Pipelines can't be created after establishing connections.”（NetworkDriver.cs L824-836）。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span><code>SimulatorLayer</code> 与 <code>SimulatorPipelineStage</code> 的主要区别是什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>两者完全等价，只是名字不同</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>前者是全局栈层，后者是某条 pipeline 内的 stage</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>前者只能用于 TCP，后者只能用于 UDP</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>后者由 <code>NetworkConfigParameter</code> 自动创建</button>
+          </div>
+          <div class="quiz-explain" hidden><code>NetworkSimulatorParameter</code> 触发栈层 <code>SimulatorLayer</code>；pipeline 里的 <code>SimulatorPipelineStage</code> 读的是模拟器 stage 参数，两者配置入口与作用范围都不同。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch1-udp.html"><span class="pg-dir">← 上一页</span><span class="pg-title">第 1 章 · UDP 数据报模型</span></a>
+      <a class="next" href="ch2-pipelines.html"><span class="pg-dir">下一节 →</span><span class="pg-title">2.2 Pipeline 流水线体系</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

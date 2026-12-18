@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.2 ReliableSequenced 协议实现 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="逐行理解 ReliableSequencedPipelineStage：8 字节可靠头与 ACK 掩码、32 默认窗口、16 位线序 → 64 位扩展、RTT/RTO 估计、乱序缓存与连续交付、Requests.Update / SendUpdate / Resume 调度，附滑动窗口实验。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch4-reliable">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch4-loop.html">4.1 ScheduleUpdate 生命周期</a><span class="sep">/</span><span class="current">4.2 ReliableSequenced 协议实现</span></nav>
+      <div class="page-kicker">第 4 章 · 运行原理</div>
+      <h1>ReliableSequenced：在 UDP 之上做滑动窗口、ACK 掩码与选择性重传</h1>
+      <p class="lead"><code>ReliableSequencedPipelineStage</code> 是 UTP 里唯一自己实现可靠传输协议的 pipeline stage。它给每个发出的包编号，在发送缓冲里保留副本直到被对端确认；接收端用位掩码记录窗口内已到达的包，把乱序包暂存，等缺口补上后连续交付。整个过程通过三个函数指针和 <code>Requests</code> 标志嵌进驱动每帧的调度里，不依赖任何后台线程或托管对象。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">4.2 / 5.1 内容页</span>
+        <span class="meta-pill">ReliableSequenced</span>
+        <span class="meta-pill">ACK 掩码</span>
+        <span class="meta-pill">RTT / RTO</span>
+        <span class="meta-pill">滑动窗口</span>
+        <span class="meta-pill mono">~20 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>可靠头的固定部分是 8 字节 <code>PacketHeader</code>：<code>Type</code>(1B)、<code>AckMaskLength</code>(1B)、<code>ProcessingTime</code>(2B)、<code>SequenceId</code>(2B)、<code>AckedSequenceId</code>(2B)，后面紧跟 ACK 位图（窗口 ≤32 用 4B，≤64 用 8B，更大用 <code>window/8</code> 字节）。默认窗口 32，所以每个可靠包头部容量是 <strong>12 字节</strong>。发送端在 <code>Send</code> 里用 <code>Write</code> 把 payload 复制进窗口槽位（下标 <code>sequence % WindowSize</code>）、写头并返回成功；同一帧或后续帧的 <code>Update</code> 调用检查 <code>timestamp &gt; SendTime + CurrentResendTime</code>，用 <code>ResumeSend</code> 重发最小未确认序号。接收端在 <code>Receive</code> 里扩展 16 位线序、更新 ACK 掩码，只有 <code>sequence == Delivered + 1</code> 才交付；乱序包用 <code>SetPacket</code> 缓存，随后通过 <code>Resume</code> 在同一调用里连续吐出。RTT 用 <code>SmoothedRtt += delta/8</code>、<code>SmoothedVariance += (|delta| − Variance)/4</code> 更新，<code>ResendTimeout = SmoothedRtt + 4 × SmoothedVariance</code>，再夹在 <code>[MinimumResendTime, MaximumResendTime]</code>（默认 64–200ms）之间。</p>
+      </div>
+
+      <h2 id="demo-reliable">动手实验：滑动窗口模拟器</h2>
+      <p>场景固定为 1–8 号包：先发送 1–8，然后 1、2、4、5 到达而 3 丢失；4、5 乱序被缓存；RTO 到期重传 3；3 到达后连续交付到 5；最后 6–8 到达。逐步观察发送端的 <code>SentPackets</code>（Acked / AckMask）与接收端 <code>Delivered</code>、乱序缓存和 ACK 覆盖如何变化。可点“下一步”或“自动播放”。</p>
+      <div class="demo" data-demo="reliable-window"></div>
+      <p class="demo-note">实验为了可读性只追踪 8 个包，并假设 6–8 比 3 的补发更晚到达。真实实现用固定窗口环形缓冲与位掩码处理任意序号；默认窗口 32，可通过 <code>WithReliableStageParameters</code> 配置（见 3.3 节）。源码：<span class="src-ref">Runtime/Pipelines/ReliableSequencedPipelineStage.cs</span>、<span class="src-ref">ReliableUtility.cs</span>、<span class="src-ref">ReliableAckMask.cs</span>。</p>
+
+      <h2 id="tradeoff">先想清楚：可靠有序的代价</h2>
+      <p>源码的类型注释把设计取舍写得很直白（<span class="src-ref">ReliableSequencedPipelineStage.cs L10-32</span>），值得在做架构选择前读完：</p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">H</span>
+          <h3>队头阻塞（Head-of-line blocking）</h3>
+          <p>任何丢包都会让后续已到达的包卡在接收缓冲里，直到丢失包被重传并交付。对“必须按序且绝对不能丢”的 RPC、玩家操作合适；对稍后会被新快照覆盖的状态更新则只会平白增加延迟。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">W</span>
+          <h3>带宽上限 = 窗口</h3>
+          <p>为了能重传，已发送未确认的包必须完整留在发送缓冲。窗口大小限制了同时在途的包数（默认 32），窗口占满时 <code>Write</code> 失败，发送返回 <code>NetworkSendQueueFull</code>。高频、大流量数据不要走可靠 pipeline。</p>
+        </div>
+      </div>
+      <div class="callout tip">
+        <p><strong>选型速记：</strong>需要“一定到达且按顺序”的消息（指令、聊天、生成/销毁事件、关键 RPC）走 <code>ReliableSequencedPipelineStage</code>；位置、动画参数等可被后续包覆盖的数据走 <code>UnreliableSequencedPipelineStage</code>（只丢弃旧序号，不重传、不缓存）；必须到达但彼此独立、无顺序要求的大块资源可考虑在应用层自行分块。大消息超过 MTU 时必须在可靠 stage <strong>之前</strong>放 <code>FragmentationPipelineStage</code>，否则可靠层无法装下超过单包上限的数据。</p>
+      </div>
+
+      <h2 id="wire">线缆格式：8 字节固定头 + ACK 位图</h2>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row"><span class="l-idx">偏移 0</span><span class="l-name">Type (1B)</span><span class="l-tag">0 = Payload，1 = Ack（<code>PacketType</code>）</span></div>
+          <div class="layer-row"><span class="l-idx">偏移 1</span><span class="l-name">AckMaskLength (1B)</span><span class="l-tag">仅窗口 &gt; 64 的优化写回时非 0；≤64 时必须为 0</span></div>
+          <div class="layer-row"><span class="l-idx">偏移 2–3</span><span class="l-name">ProcessingTime (2B)</span><span class="l-tag">对端处理该 ACK 的耗时，用于从 RTT 中扣除</span></div>
+          <div class="layer-row"><span class="l-idx">偏移 4–5</span><span class="l-name">SequenceId (2B)</span><span class="l-tag">本包序号（Ack 包写 0）；高 2 位为溢出周期，低 14 位为序号</span></div>
+          <div class="layer-row"><span class="l-idx">偏移 6–7</span><span class="l-name">AckedSequenceId (2B)</span><span class="l-tag">已收到的最大连续窗口基准序号（写入时取 <code>ReceivedPackets.Sequence</code>）</span></div>
+          <div class="layer-row direction-top"><span class="l-idx">偏移 8+</span><span class="l-name">AckMask（变长）</span><span class="l-tag">窗口 ≤32：4B；≤64：8B；&gt;64：<code>window/8</code> 字节（可优化为 <code>MinimumWriteSize()</code>）；每个 bit 代表距基准一个距离的包是否收到</span></div>
+        </div>
+        <div class="diagram-caption">图 4-3　Reliable 包在线缆上的头部布局，按 <code>PacketHeader</code>（<span class="src-ref">ReliableUtility.cs L337-345</span>）与 <code>WriteHeader</code>（L800-829）绘制。默认窗口 32 时总头部为 8 + 4 = 12 字节。</div>
+      </div>
+      <pre data-title="Runtime/Pipelines/ReliableUtility.cs L372-382、L800-829（头部容量与写入）"><code class="language-csharp">internal static int MaxPacketHeaderWireSize(int windowSize)
+{
+    var baseHeaderSize = UnsafeUtility.SizeOf&lt;PacketHeader&gt;();   // 8 字节
+    var maskSize =
+        windowSize &lt;= 32 ? sizeof(uint) :
+        windowSize &lt;= 64 ? sizeof(ulong) :
+        windowSize / 8;                  // 已确保是 8 的倍数
+    return baseHeaderSize + maskSize;
+}
+
+internal static unsafe void WriteHeader(ref NetworkPipelineContext ctx, PacketType type, long sequence = NullEntry)
+{
+    var reliable = (SharedContext*)ctx.internalSharedProcessBuffer;
+    var ackedSequence = (ushort)reliable-&gt;ReceivedPackets.Sequence;
+    var header = new PacketHeader
+    {
+        Type = (byte)type,
+        ProcessingTime = CalculateProcessingTime(ctx.internalSharedProcessBuffer, ackedSequence, ctx.timestamp),
+        SequenceId = (ushort)(type == PacketType.Ack ? 0 : sequence),
+        AckedSequenceId = ackedSequence,
+    };
+
+    var maskLength = default(int);
+    if (reliable-&gt;WindowSize &lt;= 64)
+    {
+        // 窗口 &lt;= 64 时总是固定长度，AckMaskLength 保持 0
+        maskLength = reliable-&gt;WindowSize &lt;= 32 ? sizeof(uint) : sizeof(ulong);
+    }
+    else
+    {
+        // 只有对端确认过至少一个包后才做最小长度优化
+        var shouldOptimize = reliable-&gt;SentPackets.Acked != NullEntry;
+        maskLength = shouldOptimize ? reliable-&gt;ReceivedPackets.AckMask.MinimumWriteSize() : reliable-&gt;WindowSize / 8;
+        header.AckMaskLength = (byte)maskLength;
+    }
+
+    ctx.header.WriteBytesUnsafe((byte*)&amp;header, UnsafeUtility.SizeOf&lt;PacketHeader&gt;());
+    reliable-&gt;ReceivedPackets.AckMask.WriteTo(ref ctx.header, maskLength);
+}</code></pre>
+      <p><code>ReliableAckMask</code> 的语义在源码注释里给了例子（<span class="src-ref">ReliableAckMask.cs L10-18</span>）：以最后收到的序号为基准，<code>distance 0</code> 是最新包，<code>distance 1</code> 是前一个包，以此类推。<code>Ack(distance)</code> 置位、<code>IsAcked(distance)</code> 查询、<code>Shift(count)</code> 在收到更新序号时把整个位图向高位移动、<code>Merge(other)</code> 按位或合并另一份确认信息。掩码最多容纳 <code>255 × 8 = 2040</code> 位，这正是 <code>MaxWindowSize = byte.MaxValue * ReliableAckMask.AcksPerByte = 2040</code> 的由来（<span class="src-ref">ReliableUtility.cs L191</span>）。读取端 <code>ReadHeader</code>（L759-798）会严格检查：头部不足 8 字节、窗口 ≤64 却带非 0 掩码长度（或 &gt;64 却为 0）、掩码字节不足，均打 <code>LogError</code> 并返回 0 让上层丢包。</p>
+      <div class="callout reasoning">
+        <p><strong>为什么窗口 32 用 4 字节掩码、窗口 64 用 8 字节？</strong>位图每一位表示“距 <code>AckedSequenceId</code> 的距离 d 是否已收到”。<code>AckMask.Length</code> 按 8 位一字节计，32 位恰好放进 <code>uint</code>，64 位放进 <code>ulong</code>，无需额外优化；当窗口超过 64，固定写 <code>window/8</code> 字节会浪费带宽，于是写端在 <code>SentPackets.Acked != NullEntry</code>（确认对端已经收到过至少一个包，理解溢出周期）后改用 <code>MinimumWriteSize()</code>：从最高非全 1 的 <code>ulong</code> 块算出覆盖所有未确认位所需的最小字节数；接收端根据 <code>AckMaskLength</code> 读取，其余位按全 1 补齐（<code>FromBytes</code> 从 <code>AllAcked</code> 开始拷贝）。</p>
+      </div>
+
+      <h2 id="state">内存里的状态：共享上下文 + 收发处理缓冲</h2>
+      <p>可靠 stage 的容量在 <code>StaticInitialize</code> 中算好，之后每个连接、每条 pipeline 各拿一份独立状态（<span class="src-ref">ReliableSequencedPipelineStage.cs L37-52</span>）：</p>
+      <pre data-title="Runtime/Pipelines/ReliableSequencedPipelineStage.cs L37-52"><code class="language-csharp">public NetworkPipelineStage StaticInitialize(byte* staticInstanceBuffer, int staticInstanceBufferLength, NetworkSettings settings)
+{
+    ReliableUtility.Parameters param = settings.GetReliableStageParameters();
+    param.WindowSize = (param.WindowSize + 7) &amp; ~7; // Ensure window size is a multiple of 8.
+    UnsafeUtility.MemCpy(staticInstanceBuffer, &amp;param, UnsafeUtility.SizeOf&lt;ReliableUtility.Parameters&gt;());
+
+    return new NetworkPipelineStage(
+        Receive: new TransportFunctionPointer&lt;NetworkPipelineStage.ReceiveDelegate&gt;(Receive),
+        Send: new TransportFunctionPointer&lt;NetworkPipelineStage.SendDelegate&gt;(Send),
+        InitializeConnection: new TransportFunctionPointer&lt;NetworkPipelineStage.InitializeConnectionDelegate&gt;(InitializeConnection),
+        ReceiveCapacity: ReliableUtility.ProcessCapacityNeeded(param),
+        SendCapacity: ReliableUtility.ProcessCapacityNeeded(param),
+        HeaderCapacity: ReliableUtility.MaxPacketHeaderWireSize(param.WindowSize),
+        SharedStateCapacity: ReliableUtility.SharedCapacityNeeded(param)
+    );
+}</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>区域</th><th>关键字段</th><th>作用</th></tr></thead>
+          <tbody>
+            <tr><td><code>internalSharedProcessBuffer</code><br>（<code>SharedContext</code>，收发共享）</td><td><code>SentPackets</code>（<code>Sequence / Acked / AckMask / LastAckMask / NumberOfOverflowsDetected</code>）、<code>ReceivedPackets</code>（同结构）、<code>DuplicatesSinceLastAck</code>、<code>WindowSize</code>、<code>MinimumResendTime / MaximumResendTime</code>、<code>stats</code>、<code>RttInfo</code>、计时器偏移</td><td>发送窗口与接收窗口的全部协议状态；两端各自维护“我发出去的包哪些被确认了”和“我收到的包哪些已确认给对方”。还包含 <code>2 × WindowSize</code> 个 <code>PacketTimers</code> 槽位，用于计算处理时间与 RTT（<span class="src-ref">ReliableUtility.cs L214-262、L384-392</span>）。</td></tr>
+            <tr><td><code>internalProcessBuffer</code>（发送 / 接收各一份，<code>Context</code>）</td><td><code>Capacity</code>、<code>Resume</code>、<code>Delivered</code>、<code>IndexStride</code>、<code>DataStride</code>、<code>DataPtrOffset</code></td><td>每份缓冲 = <code>Context</code> 头 + <code>WindowSize</code> 个 <code>PacketInformation</code> 索引 + <code>WindowSize</code> 个定长数据槽。发送侧存待重传的完整包（含头部预留 padding）；接收侧存乱序到达的 payload（<span class="src-ref">ReliableUtility.cs L394-404、L429-449</span>）。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <p><strong>内存代价别忽视：</strong><code>ProcessCapacityNeeded</code> 为每个方向分配 <code>align8(Context) + WindowSize × (align8(PacketInformation) + align8(1472))</code> 字节（数据槽按 <code>AbsoluteMaxMessageSize</code> 向上对齐到 8）。在 64 位平台上按默认窗口 32 粗算，单个方向约 47 KB，收发合计约 94 KiB；再加约 3 KB 的共享状态与计时器，每条连接每条可靠 pipeline 约 <strong>97 KiB</strong> 量级（不含分配器头部）。这是为了“随时能重传”必须保留的完整副本；把窗口盲目调到 2040 会按比例膨胀到数 MB / 连接。实际占用以 <code>GetPipelineBuffers</code> 返回的缓冲长度或 Profiler 为准。</p>
+      </div>
+
+      <h2 id="send">发送端：Write 保存副本、Update 驱动重传与 ACK</h2>
+      <pre data-title="Runtime/Pipelines/ReliableSequencedPipelineStage.cs L125-194（Send）"><code class="language-csharp">private static int Send(ref NetworkPipelineContext ctx, ref InboundSendBuffer inboundBuffer,
+    ref NetworkPipelineStage.Requests requests, int systemHeaderSize)
+{
+    // 请求下一帧继续调用 UpdateSend，用来检查重传或补发 ACK
+    requests = NetworkPipelineStage.Requests.Update;
+
+    var reliable = (ReliableUtility.Context*)ctx.internalProcessBuffer;
+    var shared = (ReliableUtility.SharedContext*)ctx.internalSharedProcessBuffer;
+
+    // 先释放自上次调用以来已被对端确认的包所占的槽位
+    ReliableUtility.ReleaseAcknowledgedPackets(ctx);
+
+    if (inboundBuffer.buffer != null)
+    {
+        var sequence = ReliableUtility.Write(ctx, inboundBuffer);
+        if (sequence &lt; 0)
+        {
+            // 窗口里没有空槽位：中止本次发送并上报队列满
+            inboundBuffer = default;
+            requests |= NetworkPipelineStage.Requests.Error;
+            return (int)Error.StatusCode.NetworkSendQueueFull;
+        }
+
+        ReliableUtility.WriteHeader(ref ctx, ReliableUtility.PacketType.Payload, sequence);
+        ReliableUtility.UpdateContextAfterPacketSend(ctx);
+        return (int)Error.StatusCode.Success;
+    }
+
+    // 走到这里说明是 Resume 或 Update 调用，inboundBuffer 为空
+
+    if (reliable-&gt;Resume != ReliableUtility.NullEntry)
+    {
+        ReliableUtility.WriteHeader(ref ctx, ReliableUtility.PacketType.Payload, reliable-&gt;Resume);
+        inboundBuffer = ReliableUtility.ResumeSend(ctx, ctx.header.Length);
+        ReliableUtility.UpdateContextAfterPacketSend(ctx);
+
+        reliable-&gt;Resume = ReliableUtility.GetNextSendResumeSequence(ctx);
+        if (reliable-&gt;Resume != ReliableUtility.NullEntry)
+            requests |= NetworkPipelineStage.Requests.Resume;
+        return (int)Error.StatusCode.Success;
+    }
+
+    // Update 调用：找出下一个超时未确认的最小序号
+    reliable-&gt;Resume = ReliableUtility.GetNextSendResumeSequence(ctx);
+    if (reliable-&gt;Resume != ReliableUtility.NullEntry)
+        requests |= NetworkPipelineStage.Requests.Resume;
+
+    if (ReliableUtility.ShouldSendAck(ctx))
+    {
+        ReliableUtility.WriteHeader(ref ctx, ReliableUtility.PacketType.Ack);
+        ReliableUtility.UpdateContextAfterPacketSend(ctx);
+        shared-&gt;stats.AcksSent++;
+
+        // Pipeline 机制不接受空 payload，所以附带 1 字节哑元；接收端会忽略它
+        inboundBuffer.bufferWithHeadersLength = inboundBuffer.headerPadding + 1;
+        inboundBuffer.bufferWithHeaders = (byte*)UnsafeUtility.Malloc(inboundBuffer.bufferWithHeadersLength, 8, Allocator.Temp);
+        inboundBuffer.SetBufferFromBufferWithHeaders();
+        return (int)Error.StatusCode.Success;
+    }
+
+    return (int)Error.StatusCode.Success;
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">W</span>
+          <h3><code>Write</code>：环形槽位与发送序号</h3>
+          <p>取 <code>SentPackets.Sequence</code> 作为新序号，<code>TryAquire</code> 占用 <code>sequence % WindowSize</code> 槽位；槽位被未确认的旧包占用时返回错误，发送得到 <code>NetworkSendQueueFull</code> 并置 <code>Requests.Error</code>。成功则把含 headerPadding 的缓冲与 <code>timestamp</code> 写入槽位和 <code>PacketInformation</code>，自增 <code>Sequence</code>，并调用 <code>StoreTimestamp</code> 记录发送时间（<span class="src-ref">ReliableUtility.cs L739-757、L840-847</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3><code>GetNextSendResumeSequence</code>：选最小超时序号</h3>
+          <p>遍历窗口里所有 <code>SequenceId &gt;= 0</code> 的槽位，计算 <code>needsResend = timestamp &gt; SendTime + CurrentResendTime(...)</code>，在所有到期包中选 <strong>序号最小</strong> 的返回；没有则返回 <code>NullEntry (-1)</code>（<span class="src-ref">ReliableUtility.cs L613-637</span>）。<code>ResumeSend</code> 复用同一序号与数据槽、把 <code>SendTime</code> 重置为当前时间，并处理上次优化头长造成的内存偏移（L689-730）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">A</span>
+          <h3><code>ReleaseAcknowledgedPackets</code>：按累积 ACK 回收</h3>
+          <p>每次 <code>Send</code> 开头调用：对窗口内每个有效槽位，若 <code>SequenceId &lt;= SentPackets.Acked</code>，计算距离并检查 <code>distance &gt;= WindowSize</code> 或 <code>AckMask.IsAcked(distance)</code>，满足即释放该槽位并把 <code>SendTime</code> 置 -1（<span class="src-ref">ReliableUtility.cs L580-610</span>）。这把“对端已确认”及时转化为可用窗口容量。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">!</span>
+          <h3><code>ShouldSendAck</code>：不必每包都回 ACK</h3>
+          <p>仅当 <code>ReceivedPackets.Acked &lt; ReceivedPackets.Sequence</code>（有新的最大序号尚未告知）、<code>AckMask != LastAckMask</code>（乱序到达改变了位图）、或 <code>DuplicatesSinceLastAck &gt;= 3</code>（可能 ACK 丢失导致对端反复重传）时才发送独立 ACK 包（<span class="src-ref">ReliableUtility.cs L1080-1091、L189</span>）。否则确认信息随下一次 payload 包的头部捎带。</p>
+        </div>
+      </div>
+      <p><code>WriteHeader</code> 每次都会把当前的 <code>ReceivedPackets.Sequence</code> 与 <code>ReceivedPackets.AckMask</code> 写进头部（捎带确认），然后 <code>UpdateContextAfterPacketSend</code> 把 <code>Acked = Sequence</code>、<code>LastAckMask = AckMask</code>、<code>DuplicatesSinceLastAck = 0</code>，相当于记下“这份确认已经发出去了”（<span class="src-ref">ReliableUtility.cs L831-838</span>）。<code>ProcessingTime</code> 则通过 <code>CalculateProcessingTime</code> 查对端上次收到 <code>AckedSequenceId</code> 时记录的时间戳，算出对端从收到到发出这个 ACK 花了多久，供发送端扣减（L888-895）。</p>
+
+      <h2 id="receive">接收端：乱序缓存、去重与连续交付</h2>
+      <pre data-title="Runtime/Pipelines/ReliableSequencedPipelineStage.cs L59-121（Receive）"><code class="language-csharp">private static void Receive(ref NetworkPipelineContext ctx, ref InboundRecvBuffer inboundBuffer,
+    ref NetworkPipelineStage.Requests requests, int systemHeaderSize)
+{
+    requests = NetworkPipelineStage.Requests.SendUpdate;
+
+    var reliable = (ReliableUtility.Context*)ctx.internalProcessBuffer;
+    var shared = (ReliableUtility.SharedContext*)ctx.internalSharedProcessBuffer;
+
+    if (inboundBuffer.buffer != null)     // 新到达的包，而不是 resume 调用
+    {
+        var bufferSpan = new ReadOnlySpan&lt;byte&gt;(inboundBuffer.buffer, inboundBuffer.bufferLength);
+        var headerSize = ReliableUtility.ReadHeader(bufferSpan, out var header, out var mask, shared-&gt;WindowSize);
+        if (headerSize &lt;= 0)
+        {
+            inboundBuffer = default;      // 头部非法，丢包
+            return;
+        }
+
+        var packetWithoutHeader = inboundBuffer.Slice(headerSize);
+        inboundBuffer = default;          // 默认不向更上层交付
+
+        if (header.Type == (byte)ReliableUtility.PacketType.Ack)
+        {
+            ReliableUtility.ReadAckPacket(ctx, header, mask);
+        }
+        else
+        {
+            var receivedSequenceId = ReliableUtility.Read(ctx, header, mask);
+            if (receivedSequenceId &gt;= 0)
+            {
+                var nextExpectedSequenceId = (ushort)(reliable-&gt;Delivered + 1);
+                if (receivedSequenceId == nextExpectedSequenceId)
+                {
+                    reliable-&gt;Delivered = receivedSequenceId;   // 正是期望的包：交付
+                    inboundBuffer = packetWithoutHeader;
+                }
+                else
+                {
+                    // 比期望序号更靠后：暂存到接收缓冲，等缺口补齐
+                    ReliableUtility.SetPacket(ctx.internalProcessBuffer, receivedSequenceId, packetWithoutHeader);
+                }
+            }
+        }
+    }
+
+    // 如果是 resume 调用，或刚才的包是 ACK / 乱序包（inboundBuffer 已清空），尝试取出下一个连续包
+    if (inboundBuffer.buffer == null)
+        inboundBuffer = ReliableUtility.ResumeReceive(ctx);
+
+    if (ReliableUtility.NeedResumeReceive(ctx))
+        requests |= NetworkPipelineStage.Requests.Resume;
+}</code></pre>
+      <div class="callout reasoning">
+        <p><strong>一次网络调用是怎么把缓存“抽干”的：</strong>假设 <code>Delivered = 2</code>，4、5 已在接收缓冲中，此时 3 到达。第一次进入 <code>Receive</code> 时读头、<code>Read</code> 扩展序号，<code>receivedSequenceId == 3 == Delivered + 1</code>，于是 <code>Delivered = 3</code> 并让 3 的 payload 继续向上层走（通过 pipeline 循环最终变成一条数据事件）。接着 <code>NeedResumeReceive</code> 查 <code>Delivered + 1 = 4</code> 的槽位是否有包——有，于是置 <code>Requests.Resume</code>。pipeline 处理器把 stage 下标放进 resume 队列，外层循环以 <code>inboundBuffer = default</code> 再次调用本 stage；此时走 <code>ResumeReceive</code>，取出 4、推进 <code>Delivered = 4</code>；再次检查发现 5 也在，再 <code>Resume</code>，直到 6 缺失或 <code>resumeQ</code> 耗尽。整个过程发生在同一次调用链里，应用层按 3、4、5 的顺序收到三条独立的数据事件。</p>
+      </div>
+      <p><code>Read</code>（<span class="src-ref">ReliableUtility.cs L950-1048</span>）负责把 16 位线序还原成 64 位逻辑序号并更新接收窗口：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>检查 / 动作</th><th>源码位置</th><th>行为</th></tr></thead>
+          <tbody>
+            <tr><td>16 位 → 64 位扩展</td><td><span class="src-ref">L913-948</span></td><td><code>GetSequenceId64Bits</code> 取高 2 位作为溢出周期、低 14 位作为序号；只有溢出周期与上次相同或恰好相差 1（含 3→0 回绕）才接受，否则返回 <code>NullEntry</code> 并计入 <code>PacketsStale</code>。每 16384 个序号翻转一次高 2 位。</td></tr>
+            <tr><td>窗口外过滤</td><td><span class="src-ref">L971-984</span></td><td>旧包（不大于当前 <code>ReceivedPackets.Sequence</code>）若 <code>distance &gt;= WindowSize</code> 视为过期丢弃；新包若 <code>distance &gt; WindowSize</code> 也丢弃（对端不该在窗口外发这么远）。</td></tr>
+            <tr><td>更新的最大序号</td><td><span class="src-ref">L988-1001</span></td><td>更新 <code>ReceivedPackets.Sequence</code>；<code>AckMask.Shift(distance)</code> 将位图前移并把第 0 位置 1；中间跳过的位原本为 0，逐个记入 <code>PacketsDropped</code> 统计。</td></tr>
+            <tr><td>重复包（距离处已置位）</td><td><span class="src-ref">L1020-1031</span></td><td>仍调用 <code>ReadAckPacket</code> 吸收可能更多/更新的 ACK 信息；<code>DuplicatesSinceLastAck++</code>，返回 <code>NullEntry</code> 不交付。若距上次收到包不超过当前重传时间，才会计入 <code>PacketsDuplicated</code>，避免把网络重传算成网络重复。</td></tr>
+            <tr><td>乱序包（距离处未置位）</td><td><span class="src-ref">L1033-1045</span></td><td><code>AckMask.Ack(distance)</code> 置位；记录远端接收时间戳；<code>ReadAckPacket</code> 处理头部确认；返回逻辑序号。若它到达得足够快，会把之前记入 <code>PacketsDropped</code> 的一次减掉并记入 <code>PacketsOutOfOrder</code>。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>收到对端发来的 ACK 信息则走 <code>ReadAckPacket</code>（<span class="src-ref">ReliableUtility.cs L1050-1078</span>）：先用 <code>StoreReceiveTimestamp</code> 用 <code>header.AckedSequenceId</code> 与 <code>ProcessingTime</code> 计算一个 RTT 样本；再扩展 <code>AckedSequenceId</code>；若序号非法或比已确认的最大值还旧就忽略；若小于已确认值则忽略（L1062）；若等于当前 <code>Acked</code> 则 <code>AckMask.Merge(mask)</code>（相同基准下合并确认信息）；若更大则替换 <code>Acked</code> 与整份掩码。</p>
+
+      <h2 id="rtt">RTT / RTO 估计与重传节奏</h2>
+      <pre data-title="Runtime/Pipelines/ReliableUtility.cs L849-886（RTT 与当前重传时间）"><code class="language-csharp">internal static unsafe void StoreReceiveTimestamp(byte* sharedBuffer, long sequenceId, long timestamp, ushort processingTime)
+{
+    var sharedCtx = (SharedContext*)sharedBuffer;
+    var rttInfo = sharedCtx-&gt;RttInfo;
+    var timerData = GetLocalPacketTimer(sharedBuffer, sequenceId);
+    if (timerData != null &amp;&amp; timerData-&gt;SequenceId == sequenceId)
+    {
+        if (timerData-&gt;ReceiveTime &gt; 0) return;   // 已采样过，忽略重复 ACK
+        timerData-&gt;ReceiveTime = timestamp;
+        timerData-&gt;ProcessingTime = processingTime;
+
+        rttInfo.LastRtt = (int)Math.Max(timerData-&gt;ReceiveTime - timerData-&gt;SentTime - timerData-&gt;ProcessingTime, 1);
+        var delta = rttInfo.LastRtt - rttInfo.SmoothedRtt;
+        rttInfo.SmoothedRtt += delta / 8;
+        rttInfo.SmoothedVariance += (math.abs(delta) - rttInfo.SmoothedVariance) / 4;
+        rttInfo.ResendTimeout = (int)(rttInfo.SmoothedRtt + 4 * rttInfo.SmoothedVariance);
+        sharedCtx-&gt;RttInfo = rttInfo;
+    }
+}
+
+private static unsafe int CurrentResendTime(byte* sharedBuffer)
+{
+    var sharedCtx = (SharedContext*)sharedBuffer;
+    if (sharedCtx-&gt;RttInfo.ResendTimeout &gt; sharedCtx-&gt;MaximumResendTime)
+        return sharedCtx-&gt;MaximumResendTime;
+    return Math.Max(sharedCtx-&gt;RttInfo.ResendTimeout, sharedCtx-&gt;MinimumResendTime);
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">f</span>
+          <h3>三个更新公式</h3>
+          <p>这是一套简化版 Jacobson/Karels 算法：每得到一个非重复 ACK 样本 <code>LastRtt = max(now − SentTime − ProcessingTime, 1)</code>；平滑 RTT 用 1/8 权重跟随；偏差用 1/4 权重平滑；超时 = 平滑 RTT + 4 × 偏差。初始值写死在 <code>InitializeContext</code>：<code>SmoothedVariance = 5, SmoothedRtt = 50, ResendTimeout = 50, LastRtt = 50</code>（<span class="src-ref">ReliableUtility.cs L420</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">c</span>
+          <h3>为什么还要 clamp</h3>
+          <p><code>CurrentResendTime</code> 把估计值夹在 <code>[MinimumResendTime, MaximumResendTime]</code>（默认 64ms / 200ms）。源码建议：所有连接 RTT 都小于 25ms 时可调低最小值以减少丢包后的恢复延迟；RTT 明显高于 200ms 的链路则调高最大值，避免把正常在途的包当成丢包反复重传浪费带宽（<span class="src-ref">ReliableUtility.cs L1093-1128</span>）。</p>
+        </div>
+      </div>
+      <pre data-title="运行期调整重传时间窗口（ReliableUtility 公开 API）"><code class="language-csharp">using Unity.Networking.Transport;
+using Unity.Networking.Transport.Utilities;
+
+// 对某条连接上的某条可靠 pipeline 单独调整重传上下界
+ReliableUtility.SetMinimumResendTime(32, driver, reliablePipeline, connection);
+ReliableUtility.SetMaximumResendTime(400, driver, reliablePipeline, connection);
+
+// 也可以直接读取共享上下文里的 RTT / 统计信息
+driver.GetPipelineBuffers(reliablePipeline,
+    NetworkPipelineStageId.Get&lt;ReliableSequencedPipelineStage&gt;(),
+    connection, out _, out _, out var sharedBuffer);
+// sharedBuffer 的布局即 ReliableUtility.SharedContext，可读取 RttInfo 与 stats</code></pre>
+      <p>注意 <code>SetMinimumResendTime</code> / <code>SetMaximumResendTime</code> 只改对应 <code>(pipeline, connection)</code> 的 <code>SharedContext</code>，不会回写 <code>NetworkSettings</code>；新连接仍使用 <code>NetworkSettings</code> 中的初始值。<code>RttInfo</code> 与 <code>stats</code> 都是 <code>SharedContext</code> 的公开字段，方便调试界面或监控读取。</p>
+
+      <h2 id="requests">Requests 如何驱动协议：Update、SendUpdate、Resume、Error</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Requests 标志</th><th>在哪里设置</th><th>驱动的后续动作</th></tr></thead>
+          <tbody>
+            <tr><td><code>Update</code></td><td><code>Send</code> 入口固定设置（L128）</td><td>把 <code>(connection, stage, pipeline)</code> 放进 <code>m_SendStageNeedsUpdate</code>；下一帧 <code>InternalUpdate → UpdateSend</code> 会以空 <code>inboundBuffer</code> 调用本 stage 的 <code>Send</code>，检查超时重传与是否需要发 ACK（<span class="src-ref">NetworkPipeline.cs L1017-1050</span>）。</td></tr>
+            <tr><td><code>SendUpdate</code></td><td><code>Receive</code> 入口固定设置（L62）</td><td>由接收路径写入 <code>m_SendStageNeedsUpdate</code>，同样在下一帧的 <code>UpdateSend</code> 中执行发送方向检查。因此即使应用不再发送新数据，只要收到过可靠包，发送端仍会继续发 ACK 或重传。</td></tr>
+            <tr><td><code>Resume</code></td><td>发送侧在 <code>ResumeSend</code> 后若还有下一个待重传序号（L163-164）；接收侧 <code>NeedResumeReceive</code> 为真（L119-120）</td><td>把当前 stage 下标压入 <code>resumeQ</code>；pipeline 外层循环以空缓冲再次调用同一 stage，在同一次调用中连续吐出多个重传包或连续交付缓存包，直到队列耗尽（<span class="src-ref">NetworkPipeline.cs L1093-1155</span>）。</td></tr>
+            <tr><td><code>Error</code></td><td><code>Write</code> 无法占用发送窗口槽位时，<code>Send</code> 返回 <code>NetworkSendQueueFull</code> 并置 Error（L143-144）</td><td>pipeline 处理器把这个负错误码向上冒泡给 <code>EndSend</code> / 重传调用方；在 <code>UpdateSend</code> 的后台重传里失败则仅记录 <code>Debug.LogWarning("Sending from within pipeline failed...")</code>（<span class="src-ref">NetworkPipeline.cs L1040-1050</span>）。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>这些标志解释了为什么可靠传输不需要独立线程：应用可能一整秒都不调用 <code>EndSend</code>，但只要此前发送过可靠包，<code>Send</code> 设置的 <code>Update</code> 和 <code>Receive</code> 设置的 <code>SendUpdate</code> 就让驱动每帧在 <code>InternalUpdate</code> 里自动重入 <code>Send</code> 的 Update 分支，检查超时并触发重传或独立 ACK。应用需要做的只有每帧调用 <code>ScheduleUpdate</code> 并把事件读完。</p>
+
+      <h2 id="code">代码：创建可靠 pipeline、发送并接收</h2>
+      <pre data-title="创建可靠 pipeline 并收发数据（含 Fragmentation 的正确顺序）"><code class="language-csharp">using Unity.Collections;
+using Unity.Networking.Transport;
+using Unity.Networking.Transport.Utilities;
+
+// 1) 配置并创建驱动（Bind / Connect / CreatePipeline 必须在此之前完成）
+var settings = new NetworkSettings();
+settings.WithReliableStageParameters(
+    windowSize: 32,              // 默认 32；最大 2040；超过 64 建议传 8 的倍数
+    minimumResendTime: 64,
+    maximumResendTime: 200);
+
+using var driver = NetworkDriver.Create(settings);
+settings.Dispose();
+
+// 可靠通道：可发到 MTU 以内的小消息
+var reliable = driver.CreatePipeline(typeof(ReliableSequencedPipelineStage));
+
+// 大消息：必须先分片，再可靠（反过来会抛 InvalidOperationException）
+var reliableLarge = driver.CreatePipeline(
+    typeof(FragmentationPipelineStage),
+    typeof(ReliableSequencedPipelineStage));
+
+// 2) Bind + Listen（服务器）或 Connect（客户端）……
+
+// 3) 发送：BeginSend 指定的 pipeline 决定包走哪条 stage 链
+int SendCommand(NetworkDriver driver, NetworkConnection conn, NetworkPipeline pipe, int command)
+{
+    var err = driver.BeginSend(pipe, conn, out var writer);
+    if (err &lt; 0) return err;
+    writer.WriteInt(command);
+    err = driver.EndSend(writer);   // 可能返回 NetworkPacketOverflow / NetworkSendQueueFull
+    return err;
+}
+
+// 4) 接收：PopEvent 给出的 pipeline 就是数据经过的 pipeline
+void ReceiveCommands(NetworkDriver driver, ref NativeList&lt;NetworkConnection&gt; conns)
+{
+    for (int i = 0; i &lt; conns.Length; i++)
+    {
+        NetworkEvent.Type evt;
+        while ((evt = conns[i].PopEvent(driver, out var reader, out var pipe)) != NetworkEvent.Type.Empty)
+        {
+            if (evt == NetworkEvent.Type.Data &amp;&amp; pipe.Id == reliable.Id)
+            {
+                int command = reader.ReadInt();   // 可靠通道保证按发送顺序到达、不丢不重
+                // 处理 command
+            }
+        }
+    }
+}</code></pre>
+      <div class="callout danger">
+        <p><strong>双端必须使用相同的可靠配置与 pipeline 定义：</strong>Reliable 头部长度取决于窗口大小，而接收端 <code>ReadHeader</code> 用<strong>本端</strong>的 <code>WindowSize</code> 校验掩码长度；两端窗口配置不一致（例如一端 32 一端 64）会直接触发 <em>“ack mask length doesn't match window size”</em> 并丢包。同理，pipeline 的创建顺序决定 <code>pipelineId</code>，两端必须按完全一致的顺序创建相同数量的 pipeline，否则 <code>TopLayer</code> 或 <code>NetworkPipelineProcessor.Receive</code> 会报无效 pipeline 并丢弃所有包。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>4.2 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>默认窗口 32 时，可靠 stage 的 <code>HeaderCapacity</code> 是多少字节？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>8 字节</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>12 字节：8 字节固定 <code>PacketHeader</code> + 4 字节 ACK 掩码</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>16 字节：8 字节固定头 + 8 字节 <code>ulong</code> 掩码</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>32 字节：每个窗口槽位 1 字节</button>
+          </div>
+          <div class="quiz-explain" hidden><code>sizeof(PacketHeader) = 1 + 1 + 2 + 2 + 2 = 8</code>；<code>MaxPacketHeaderWireSize(32)</code> 选择 <code>sizeof(uint) = 4</code>，合计 12 字节。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>接收端 <code>Delivered = 2</code>、期望 3；此时 5 号包先到达，会发生什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>立即把 5 号交付给应用，之后 3、4 到达时丢弃</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span><code>Read</code> 更新 ACK 掩码后，<code>SetPacket</code> 把 5 缓存到接收缓冲；不交付，等 3、4 到达后由 <code>ResumeReceive</code> 按序吐出</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>立刻请求对端从 3 开始全部重传，并丢弃 5</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>直接断开连接</button>
+          </div>
+          <div class="quiz-explain" hidden><code>receivedSequenceId (5) != Delivered + 1 (3)</code>，进入 <code>SetPacket</code> 缓存分支；<code>Read</code> 已在掩码里记录距离并推进 <code>ReceivedPackets.Sequence</code>，所以对端可据此选择性重传缺失的 3、4。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span><code>GetNextSendResumeSequence</code> 如何挑选下一个要重传的包？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>随机挑一个未确认的包</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>挑最近发送的未确认包，以保证最新数据先到</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span>遍历窗口，找 <code>timestamp &gt; SendTime + CurrentResendTime</code> 且序号最小的未确认包；没有则返回 <code>NullEntry</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>重传整个窗口的所有未确认包，不判断超时</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ReliableUtility.GetNextSendResumeSequence</code> 对每个有效槽位计算 <code>needsResend = context.timestamp &gt; info-&gt;SendTime + resendTimeout</code>，在满足条件的包里保留 <code>SequenceId</code> 最小者；后续多包重传通过 <code>Requests.Resume</code> 在同一调用里逐个取出。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>在线缆头里序号只有 16 位，<code>GetSequenceId64Bits</code> 如何避免回绕后把新包误判为旧包？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>把 16 位拆成高 2 位溢出周期 + 低 14 位序号，只接受与上次周期相同或恰好相差 1 的包，再拼出 64 位逻辑序号</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>用当前系统时间替换序号</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>每帧把所有未确认包重新编号</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>16 位序号本身就足够，不存在回绕问题</button>
+          </div>
+          <div class="quiz-explain" hidden><code>GetSequenceId64Bits</code>：<code>overflowCycle = seq16 &gt;&gt; 14</code>，<code>sequence = seq16 &amp; 0x3FFF</code>；只有 <code>overflowCycle == LastReceivedOverflowCycle</code> 或恰好多一个周期（含 3→0 回绕）才接受，并相应维护 <code>NumberOfOverflowsDetected</code> 与 50 位高位，拼成 <code>(upper50Bits &lt;&lt; 14) | sequence</code>。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch4-loop.html"><span class="pg-dir">← 上一节</span><span class="pg-title">4.1 ScheduleUpdate 生命周期</span></a>
+      <a class="next" href="ch4-udp-interface.html"><span class="pg-dir">下一节 →</span><span class="pg-title">4.3 UDPNetworkInterface 与 Baselib</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

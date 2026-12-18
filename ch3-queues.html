@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.2 PacketsQueue 与内存布局 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="拆解 PacketsQueue 预分配内存池：PacketMetadata 20B 紧贴 Payload、64 字节缓存行步长、Endpoint 独立池、原子 FreeList、PacketProcessor 切片 API。附内存布局检视器。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch3-queues">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch3-data.html">3.1 连接与端点数据结构</a><span class="sep">/</span><span class="current">3.2 PacketsQueue 与内存布局</span></nav>
+      <div class="page-kicker">第 3 章 · 内存</div>
+      <h1>PacketsQueue：每包 64 字节对齐的预分配内存池</h1>
+      <p class="lead">UTP 不在热路径上为每个数据包 <code>new</code> 对象，而是启动时一次性分配两大块持久内存：一块按 <code>PacketMetadata + Payload</code> 组成固定步长的包槽，另一块单独放 <code>NetworkEndpoint</code>。收发队列、连接层、pipeline 与 UDP 接口都只传递槽位下标与切片视图。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">3.2 / 5.1 内容页</span>
+        <span class="meta-pill">PacketsQueue</span>
+        <span class="meta-pill">64B 对齐</span>
+        <span class="meta-pill">PacketProcessor</span>
+        <span class="meta-pill mono">~14 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong><code>PacketsQueue</code> 由三部分构成：<code>NativeList&lt;int&gt; m_Queue</code> 记录已入队的槽位下标；<code>UnsafeAtomicFreeList m_FreeList</code> 管理可用槽位，支持并发获取；<code>NativeArray&lt;PacketBuffer&gt; m_Buffers</code> 为每个槽位保存 Metadata / Payload / Endpoint 三个指针。构造时先把 <code>payloadSize + sizeof(PacketMetadata)</code> 向上对齐到缓存行大小（通常 64B）作为包步长，再单独按缓存行对齐 <code>NetworkEndpoint</code>。默认 <code>PacketMetadata</code> 为 20 字节（3 个 int + 1 个 <code>ConnectionId</code>），在非 WebGL 平台上 <code>NetworkEndpoint</code> 为 64 字节。于是 <code>capacity=4, payloadSize=1400</code> 时，包池与端点池合计约 6 KB。实际传给 <code>PacketProcessor</code> 的不是对象，而是一份三指针 + 切片偏移的轻量值。</p>
+      </div>
+
+      <h2 id="demo-memory">动手实验：PacketsQueue 内存布局检视器</h2>
+      <p>拖动滑块改变队列容量（1–8）与单包最大 payload（512–2048，步进 4），观察步长如何被向上取整到 64 的倍数、每个槽位浪费了多少 Padding，以及 Payload 池与 Endpoint 池的总字节数。</p>
+      <div class="demo" data-demo="memory-layout"></div>
+      <p class="demo-note">计算公式来自 <span class="src-ref">Runtime/PacketsQueue.cs L84-121</span> 与 <span class="src-ref">Runtime/PacketsQueue.cs L142-172</span>；<code>PacketMetadata</code> 字段见 <span class="src-ref">Runtime/PacketMetadata.cs L3-8</span>。实验只统计两块大内存池，不含 <code>m_Buffers</code> 数组、队列、FreeList 与分配器头部开销。</p>
+
+      <h2 id="why-pool">为什么不直接 new 一个 byte[]</h2>
+      <p>网络循环每帧要处理成百上千个包，且大量代码在 Job 与 Burst 中运行。频繁的托管分配会带来 GC 停顿、缓存不友好与无法跨线程共享等问题。预分配池带来三个直接收益：</p>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">01</span>
+          <h3>零热路径分配</h3>
+          <p>入队只从 FreeList 弹出一个下标并重置 Metadata，不调用 <code>Malloc</code>；出队后归还下标。所有大块内存在构造时一次分配。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">02</span>
+          <h3>缓存行对齐</h3>
+          <p>每个包槽的步长向上对齐到 <code>JobsUtility.CacheLineSize</code>，避免两个槽共享同一缓存行导致不同线程写入时伪共享；包池与端点池的起始地址也按缓存行对齐。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">03</span>
+          <h3>无锁并发获取</h3>
+          <p><code>UnsafeAtomicFreeList</code> 允许收发 Job 在多线程中安全地申请/释放槽位；队列本身用 <code>NativeList&lt;int&gt;</code> 记录顺序。</p>
+        </div>
+      </div>
+
+      <h2 id="layout">一个槽位的三段指针</h2>
+      <p>构造函数先算出 <code>metadataSize = sizeof(PacketMetadata)</code> 与 <code>endpointSize = sizeof(NetworkEndpoint)</code>，然后 <code>payloadAndMetadataSize = payloadSize + metadataSize</code>，再用 <code>AddPaddingToAlign(..., JobsUtility.CacheLineSize)</code> 把包步长与端点大小都圆整到缓存行倍数。随后只 <code>Malloc</code> 两块：</p>
+      <pre data-title="Runtime/PacketsQueue.cs L90-120（节选）"><code class="language-csharp">var metadataSize = UnsafeUtility.SizeOf&lt;PacketMetadata&gt;();   // 20 B
+var endpointSize = UnsafeUtility.SizeOf&lt;NetworkEndpoint&gt;();   // 非 WebGL 为 64 B
+
+// PacketMetadata is prepended to the payload
+var payloadAndMetadataSize = payloadSize + metadataSize;
+
+payloadAndMetadataSize = AddPaddingToAlign(payloadAndMetadataSize, JobsUtility.CacheLineSize);
+endpointSize            = AddPaddingToAlign(endpointSize, JobsUtility.CacheLineSize);
+
+m_PayloadsPtr = new IntPtr(UnsafeUtility.Malloc(
+    capacity * payloadAndMetadataSize, JobsUtility.CacheLineSize, Allocator.Persistent));
+m_EndpointsPtr = new IntPtr(UnsafeUtility.Malloc(
+    capacity * endpointSize, JobsUtility.CacheLineSize, Allocator.Persistent));</code></pre>
+      <p>接着 <code>FillBufferPointers</code> Job 为每个下标 <code>i</code> 写入三个指针（<span class="src-ref">PacketsQueue.cs L156-171</span>）：</p>
+      <pre data-title="Runtime/PacketsQueue.cs L162-170"><code class="language-csharp">for (int i = 0; i &lt; Buffers.Length; i++)
+{
+    Buffers[i] = new PacketBuffer
+    {
+        Metadata = new IntPtr(payloadsPtr + i * PayloadAndMetadataSize),
+        Payload  = new IntPtr(payloadsPtr + i * PayloadAndMetadataSize + metadataSize),
+        Endpoint = new IntPtr(endpointsPtr + i * EndpointSize),
+    };
+}</code></pre>
+      <p>也就是说，Metadata 不是独立数组，而是紧挨着每个槽位 Payload 开头放置的 20 字节；Payload 指针天生指向 Metadata 末尾。这样一次按槽位下标的访问就能同时定位长度、偏移、容量、所属连接与目标端点引用，而不必额外查表。</p>
+
+      <h2 id="numbers">默认参数下到底占多少内存</h2>
+      <p>设缓存行大小为 64，非 WebGL 的 <code>NetworkEndpoint</code> 为 64B，<code>PacketMetadata</code> 为 20B，则：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>量</th><th>公式</th><th><code>capacity=4, payload=1400</code></th></tr></thead>
+          <tbody>
+            <tr><td>Metadata 大小</td><td><code>sizeof(PacketMetadata) = 3×int + ConnectionId(8)</code></td><td>20 B</td></tr>
+            <tr><td>Endpoint 大小</td><td><code>sizeof(NetworkEndpoint)</code>（非 WebGL）</td><td>64 B</td></tr>
+            <tr><td>未对齐包步长</td><td><code>payloadSize + metadataSize</code></td><td>1420 B</td></tr>
+            <tr><td>对齐后包步长</td><td><code>alignUp(未对齐, 64)</code></td><td>1472 B（每槽 52 B Padding）</td></tr>
+            <tr><td>包池总大小</td><td><code>capacity × 包步长</code></td><td>5888 B</td></tr>
+            <tr><td>Endpoint 池总大小</td><td><code>capacity × alignUp(64, 64)</code></td><td>256 B</td></tr>
+            <tr><td>两块大池合计</td><td>包池 + Endpoint 池</td><td>6144 B（6 KiB）</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <p><strong>这只是“大池”的大小：</strong><code>PacketsQueue</code> 还持有 <code>NativeList&lt;int&gt; m_Queue</code>（每项 4B，容量至少等于 capacity）、<code>UnsafeAtomicFreeList</code> 内部结构、<code>NativeArray&lt;PacketBuffer&gt;</code>（非 WebGL 下每项 3 个 <code>IntPtr</code>，64 位平台约 24B）、调试用位图与分配器元数据。判断总内存占用时应以 Profiler 为准；实验与表中数字只用于理解布局的主干。</p>
+      </div>
+
+      <h2 id="metadata">PacketMetadata：20 字节描述“这一包是什么”</h2>
+      <pre data-title="Runtime/PacketMetadata.cs L3-8"><code class="language-csharp">internal struct PacketMetadata
+{
+    public int DataLength;      // 当前有效字节数
+    public int DataOffset;      // 有效数据在槽位里的起始偏移（可预留头部空间）
+    public int DataCapacity;    // 槽位可写总容量
+    public ConnectionId Connection;  // 所属连接（Id + Version，8 B）
+}</code></pre>
+      <p>四个字段合起来正好 <code>4 + 4 + 4 + 8 = 20</code> 字节。<code>DataOffset</code> 让包可以在头部预留空间后“向前生长”：例如连接层或 pipeline 层在 payload 前面写入协议头时，只需维护 <code>Offset</code> 与 <code>Length</code>，不必搬移全部数据。<code>EnqueuePacket</code> 获取槽位时把 Metadata 重置为 <code>{ DataOffset = m_DefaultDataOffset }</code>，并在入队后设置 <code>DataCapacity = PayloadCapacity</code>（<span class="src-ref">PacketsQueue.cs L238-269</span>）。<code>SetDefaultDataOffset</code> 由上层在需要预留头部/尾部空间时调整。</p>
+      <p>注意 <code>Connection</code> 在 Metadata 里、而不在 Payload 中；<code>Endpoint</code> 又是单独池。因此一个“包”在内存上分为 Metadata 段、Payload 段与 Endpoint 段，但逻辑上由<strong>同一个 bufferIndex</strong> 绑定，释放时一起归还 FreeList。</p>
+
+      <h2 id="processor">PacketProcessor：不拥有内存的切片视图</h2>
+      <p><code>PacketProcessor</code> 是一个公开的 <code>unsafe struct</code>，内部只读拷贝一份 <code>PacketBuffer</code>（三个指针）。它不是包的所有者，也不负责释放；它提供对当前槽位的切片化读写：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>成员</th><th>含义</th><th>源码</th></tr></thead>
+          <tbody>
+            <tr><td><code>IsCreated</code></td><td><code>Payload</code> 指针是否非空</td><td><span class="src-ref">PacketProcessor.cs L21</span></td></tr>
+            <tr><td><code>Length</code> / <code>Offset</code> / <code>Capacity</code></td><td>直接读写 Metadata 的 <code>DataLength</code> / <code>DataOffset</code> / <code>DataCapacity</code></td><td><span class="src-ref">PacketProcessor.cs L25-33</span></td></tr>
+            <tr><td><code>BytesAvailableAtEnd</code></td><td><code>Capacity - (Offset + Length)</code>，末尾还能追加多少字节</td><td><span class="src-ref">PacketProcessor.cs L37</span></td></tr>
+            <tr><td><code>BytesAvailableAtStart</code></td><td><code>Offset</code>，头部还能向前写多少字节</td><td><span class="src-ref">PacketProcessor.cs L41</span></td></tr>
+            <tr><td><code>EndpointRef</code></td><td><code>ref NetworkEndpoint</code>，收包时是来源端点，发包时是目标端点</td><td><span class="src-ref">PacketProcessor.cs L43-50</span></td></tr>
+            <tr><td><code>GetPayloadDataRef&lt;T&gt;(offset)</code></td><td>把 payload 指定偏移重新解释为 <code>ref T</code>，只在有容量时可用</td><td><span class="src-ref">PacketProcessor.cs L70-77</span></td></tr>
+            <tr><td><code>AppendToPayload(...)</code></td><td>在有效数据末尾追加字节/值/另一个包，并增加 <code>DataLength</code></td><td><span class="src-ref">PacketProcessor.cs L89-140</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>为什么 API 有 <code>BytesAvailableAtStart</code> 与 <code>BytesAvailableAtEnd</code>：</strong>因为包不是 <code>List&lt;byte&gt;</code>，而是固定槽位里的一段窗口。接收方向需要剥掉各层协议头时，可以前移 <code>Offset</code>、减少 <code>Length</code>，把指针“切”到 payload 开头而不复制数据；发送方向各层在头部预留区向前写入，则消耗 <code>BytesAvailableAtStart</code>。这就是 <code>PacketProcessor</code> 被设计为切片而非数组的核心原因。</p>
+      </div>
+
+      <h2 id="enqueue-lifecycle">入队、出队与生命周期</h2>
+      <ol>
+        <li><strong>申请槽位：</strong><code>EnqueuePacket(out packetProcessor)</code> 调用 <code>TryAcquireBuffer</code> 从 <code>UnsafeAtomicFreeList</code> 弹出一个 <code>bufferIndex</code>；失败返回 <code>false</code> 且 <code>packetProcessor = default</code>（<span class="src-ref">PacketsQueue.cs L238-249、L347-358</span>）。</li>
+        <li><strong>初始化：</strong>把该槽位的 <code>PacketMetadata</code> 置为 <code>{ DataOffset = m_DefaultDataOffset }</code>，把 <code>bufferIndex</code> 追加进 <code>m_Queue</code>，并令 <code>DataCapacity = PayloadCapacity</code>（<span class="src-ref">PacketsQueue.cs L264-269</span>）。</li>
+        <li><strong>使用：</strong>调用者通过返回的 <code>PacketProcessor</code> 写 Metadata、写 Payload、设置 <code>EndpointRef</code>；包在队列中的逻辑下标是 <code>m_Queue</code> 的位置，而槽位身份是 <code>bufferIndex</code>。</li>
+        <li><strong>出队/释放：</strong>接口层或管线消费完成后释放槽位；<code>Clear()</code> 会遍历队列逐个 <code>DropPacket</code>：把 Metadata 清零并 <code>ReleaseBuffer</code> 归还 FreeList（<span class="src-ref">PacketsQueue.cs L310-332、L360-367</span>）。</li>
+        <li><strong>队列间搬运：</strong><code>EnqueuePackets(ref originQueue)</code> 把源队列每个非空包复制到本队列（<span class="src-ref">PacketsQueue.cs L277-301</span>），容量不够时直接停止后续复制而不报错，调用方需自己估算容量。</li>
+      </ol>
+      <div class="callout danger">
+        <p><strong>不要保存 <code>PacketProcessor</code> 跨队列生命周期使用：</strong>它只拷贝了三个指针，不持有引用计数，也没有安全句柄。包被释放并复用于另一个数据包后，旧 <code>PacketProcessor</code> 仍指向同一块内存，读写会悄悄污染新包。需要长期保存的信息必须在释放前复制到自己的容器，或在同一帧内完成处理。</p>
+      </div>
+
+      <h2 id="code">代码：从队列取包、读取并追加</h2>
+      <pre data-title="使用 PacketsQueue 的典型形态（示意）"><code class="language-csharp">unsafe bool TryReadInt(ref PacketsQueue queue, out int sum)
+{
+    sum = 0;
+    for (int i = 0; i &lt; queue.Count; i++)
+    {
+        // queue[i] 返回队列逻辑下标 i 的 PacketProcessor 切片
+        PacketProcessor packet = queue[i];
+        if (packet.Length &lt; sizeof(int))
+            continue;
+
+        // 把 payload 开头 4 字节当作 int 读取（注意对齐与端序）
+        ref int value = ref packet.GetPayloadDataRef&lt;int&gt;();
+        sum += value;
+
+        // 追加 4 字节：只有 BytesAvailableAtEnd 足够时才成功
+        if (packet.BytesAvailableAtEnd &gt;= sizeof(int))
+            packet.AppendToPayload(sum);
+    }
+    return queue.Count &gt; 0;
+}</code></pre>
+      <p>注意 <code>PacketsQueue</code> 是 <code>unsafe struct</code>，内部指针和 <code>NativeList</code>/<code>NativeArray</code> 都属于非托管内存；它实现了 <code>IDisposable</code>，释放时必须由创建者调用 <code>Dispose()</code>，且所有仍持有其切片的 Job 必须已完成。队列容量在构造后固定，运行中池被占满时 <code>EnqueuePacket</code> 返回 <code>false</code>，UTP 会把对应的上层错误表现为发送队列满或接收队列满。</p>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>3.2 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span><code>capacity=4, payloadSize=1400</code> 时，为什么包步长是 1472B 而不是 1420B？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span><code>payload + metadata = 1420</code>，向上对齐到 64 的倍数得到 1472</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>因为 <code>NetworkEndpoint</code> 的 64B 被加到了每个包上</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>因为 1400 本身就是 64 的倍数</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>因为 <code>PacketProcessor</code> 固定占 52B</button>
+          </div>
+          <div class="quiz-explain" hidden><code>PacketMetadata</code> 是 20B，紧贴 Payload 前；1420 向上取整到 64 的倍数是 1472（64 × 23），端点池是另外分配的。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>在非 WebGL 平台上，<code>PacketMetadata</code> 与 <code>NetworkEndpoint</code> 的大小分别是？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>16B 与 64B</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>20B 与 64B</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>20B 与 20B</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>64B 与 128B</button>
+          </div>
+          <div class="quiz-explain" hidden><code>PacketMetadata</code> = 3 个 int（12B）+ <code>ConnectionId</code>（Id、Version 各 4B，共 8B）= 20B；<code>NetworkEndpoint</code> 在非 WebGL 平台为 64B。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>为什么 <code>PacketProcessor</code> 要提供 <code>BytesAvailableAtStart</code>？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>用于统计已经释放的槽位数量</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>因为包是固定槽位中的一段窗口，各层可能需要在 payload 前方预留或写入协议头</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>它是 Endpoint 池的剩余字节数</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>它表示 Metadata 的固定 20 字节</button>
+          </div>
+          <div class="quiz-explain" hidden><code>BytesAvailableAtStart = Offset</code>，即有效数据之前还有多少前置空间可用；包头可以写到这里，而不必搬移已有 payload。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>关于 <code>PacketsQueue.EnqueuePacket(out PacketProcessor)</code> 在池满时的行为，哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>自动扩容 <code>m_Buffers</code> 并抛异常</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>返回 <code>false</code>，并将 <code>packetProcessor</code> 置为 <code>default</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>覆盖队列里最旧的包</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>阻塞当前线程直到有空位</button>
+          </div>
+          <div class="quiz-explain" hidden>池容量固定；<code>TryAcquireBuffer</code> 从原子 FreeList 弹出失败时返回 false，<code>EnqueuePacket</code> 相应返回 false 并输出默认 <code>PacketProcessor</code>。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch3-data.html"><span class="pg-dir">← 上一节</span><span class="pg-title">3.1 连接与端点数据结构</span></a>
+      <a class="next" href="ch3-params.html"><span class="pg-dir">下一节 →</span><span class="pg-title">3.3 NetworkSettings 与参数</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

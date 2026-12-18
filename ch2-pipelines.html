@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.2 Pipeline 流水线体系 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="深入 NetworkPipeline：INetworkPipelineStage、NetworkPipelineStage 函数指针与容量字段、Requests 标志、内置 stage、注册与合法性校验、CreatePipeline 头部累计，附 Pipeline 组装器。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch2-pipelines">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch2-overview.html">2.1 NetworkDriver 与 NetworkStack</a><span class="sep">/</span><span class="current">2.2 Pipeline 流水线体系</span></nav>
+      <div class="page-kicker">第 2 章 · Pipeline</div>
+      <h1>Pipeline：把可靠性、分片、保序做成可插拔的 Stage 链</h1>
+      <p class="lead">一条 pipeline 是有序的 <code>INetworkPipelineStage</code> 列表。发送时按列表从第 0 个 stage 跑到最后一个，接收时反过来。每个 stage 声明自己需要多少头部、静态状态、共享状态与收发处理缓冲，运行期通过函数指针在 Burst 兼容的无托管代码中被调用。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">2.2 / 5.1 内容页</span>
+        <span class="meta-pill">INetworkPipelineStage</span>
+        <span class="meta-pill">函数指针</span>
+        <span class="meta-pill">HeaderCapacity</span>
+        <span class="meta-pill mono">~16 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>你不需要继承类，而是实现一个 <code>unmanaged</code> 的 <code>INetworkPipelineStage</code> 结构体：在 <code>StaticInitialize</code> 里用三个函数指针和容量字段构造 <code>NetworkPipelineStage</code>。驱动启动时已经注册了 Null、Fragmentation、ReliableSequenced、UnreliableSequenced、Simulator 五种内置 stage；之后用 <code>CreatePipeline(...)</code> 把 stage id 排成一条链。stage 顺序就是发送处理顺序，接收逆序。唯一被显式禁止的常见组合是 <code>ReliableSequenced → Fragmentation</code>，必须把 Fragmentation 放在 Reliable 前面。</p>
+      </div>
+
+      <h2 id="demo-pipeline">动手实验：Pipeline 组装器</h2>
+      <p>在左侧添加 stage、用上下箭头或移除按钮调整顺序，右侧会实时给出累计头部容量、线缆上的字节布局与合法性判定。试着先加 Reliable 再加 Fragmentation，看看 <code>ValidateStages</code> 抛出的异常文本；再调小 Reliable 窗口，看 ACK 掩码占用怎样变化。</p>
+      <div class="demo" data-demo="pipeline-builder"></div>
+      <p class="demo-note">实验中的 HeaderCapacity 规则：Reliable = 8B 固定头 + ACK 掩码（窗口 ≤32 用 4B，≤64 用 8B，更大用 window/8 字节）；Fragmentation = 2B（调试宏下 6B）；UnreliableSequenced = 2B；Simulator / Null = 0B。源码见 <span class="src-ref">Runtime/Pipelines/ReliableSequencedPipelineStage.cs L37-52</span>、<span class="src-ref">Runtime/Pipelines/ReliableUtility.cs L372-382</span>、<span class="src-ref">Runtime/Pipelines/FragmentationPipelineStage.cs L38-42</span>。</p>
+
+      <h2 id="abstraction">三个核心类型：Stage、Pipeline、StageId</h2>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">S</span>
+          <h3><code>INetworkPipelineStage</code></h3>
+          <p>你实现的无托管结构体。它只负责两件事：告诉驱动静态状态要多大（<code>StaticSize</code>），以及在 <code>StaticInitialize</code> 中用配置填充一个 <code>NetworkPipelineStage</code> 描述符。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">P</span>
+          <h3><code>NetworkPipelineStage</code></h3>
+          <p>运行期描述符：三个函数指针（Receive / Send / InitializeConnection）加五个容量字段。驱动把它按 stage 注册一次，再让不同 pipeline 引用它。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">ID</span>
+          <h3><code>NetworkPipelineStageId</code></h3>
+          <p>stage 类型的身份，由 <code>BurstRuntime.GetHashCode64&lt;T&gt;()</code> 生成。注册与创建 pipeline 都用它匹配，不依赖字符串。</p>
+        </div>
+      </div>
+
+      <pre data-title="Runtime/NetworkPipeline.cs L123-143：INetworkPipelineStage"><code class="language-csharp">public unsafe interface INetworkPipelineStage
+{
+    NetworkPipelineStage StaticInitialize(byte* staticInstanceBuffer,
+                                          int staticInstanceBufferLength,
+                                          NetworkSettings settings);
+
+    int StaticSize { get; }
+}</code></pre>
+      <p>注意两个方法/属性的分工：<code>StaticSize</code> 在注册前读取，用来为所有连接共享的“静态状态”分配空间；<code>StaticInitialize</code> 收到的就是这块空间的指针与长度，它返回的 <code>NetworkPipelineStage</code> 决定每个连接需要多少处理缓冲、头部多长以及调用哪些函数指针。配置参数（如窗口大小）通常在这里从 <code>NetworkSettings</code> 读出并写进静态缓冲，供后续每次收发读取。</p>
+
+      <h2 id="descriptor">NetworkPipelineStage 描述符的五个容量</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>字段</th><th>含义</th><th>分配粒度 / 生命周期</th></tr></thead>
+          <tbody>
+            <tr><td><code>ReceiveCapacity</code></td><td>接收方向 <code>internalProcessBuffer</code> 大小</td><td>每条 pipeline 的每个连接独立，按 8 字节向上对齐累加</td></tr>
+            <tr><td><code>SendCapacity</code></td><td>发送方向 <code>internalProcessBuffer</code> 大小</td><td>同上，但位于 send buffer；每连接头部还留了一个 8 字节的 spinlock 区（<span class="src-ref">NetworkPipeline.cs L738-748</span>）</td></tr>
+            <tr><td><code>HeaderCapacity</code></td><td>该 stage 在包上占用的最大协议头字节数</td><td>线性累加为 pipeline 的总头部容量；运行期每包实际写多少由 stage 自己决定</td></tr>
+            <tr><td><code>SharedStateCapacity</code></td><td>收发两侧共享的每连接状态</td><td>按 8 字节对齐累加，常用于两侧协作的滑动窗口、序列表</td></tr>
+            <tr><td><code>PayloadCapacity</code></td><td>stage 能处理的最大负载；<code>0</code> 表示不限</td><td>整条 pipeline 取<strong>第一个非 0</strong> 的值（<span class="src-ref">NetworkPipeline.cs L911-914</span>）</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <pre data-title="Runtime/NetworkPipeline.cs L162-198（描述符与 Requests）"><code class="language-csharp">public NetworkPipelineStage(
+    TransportFunctionPointer&lt;ReceiveDelegate&gt; Receive,
+    TransportFunctionPointer&lt;SendDelegate&gt; Send,
+    TransportFunctionPointer&lt;InitializeConnectionDelegate&gt; InitializeConnection,
+    int ReceiveCapacity, int SendCapacity, int HeaderCapacity,
+    int SharedStateCapacity, int PayloadCapacity = 0)
+{ /* 保存函数指针与容量 */ }
+
+[Flags]
+public enum Requests
+{
+    None = 0,
+    Resume = 1,       // 立即用当前缓冲区再次调用本 stage（或其前一个 stage 的 resume 流程）
+    Update = 2,       // 下一帧 UpdateReceive 时再次运行接收逻辑
+    SendUpdate = 4,   // 下一帧 UpdateSend 时运行发送逻辑（例如发送延迟 ACK）
+    Error = 8         // Send 返回的错误需要冒泡给调用方
+}</code></pre>
+      <div class="callout reasoning">
+        <p><strong>Requests 不是“返回值”，而是双向协议：</strong>函数指针签名把 <code>ref Requests requests</code> 作为参数传进去，stage 在运行中按位或进去。发送函数另外返回一个 <code>int</code> 错误码。<code>Error</code> 标志只影响错误是否传播（<span class="src-ref">NetworkPipeline.cs L551-563</span>）；<code>Resume</code> 会把当前 stage 下标压入 resume 队列，让 stage 可以在一帧内循环吐出缓存的多个包；<code>Update</code> / <code>SendUpdate</code> 则让驱动下一帧自动再调它，而无需应用再次发送。这些标志是可靠协议能“后台重传、后台补 ACK”的关键。</p>
+      </div>
+
+      <h2 id="function-pointers">函数指针签名与三块处理缓冲</h2>
+      <pre data-title="Runtime/NetworkPipeline.cs L203-232：三个委托"><code class="language-csharp">[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void ReceiveDelegate(ref NetworkPipelineContext ctx,
+    ref InboundRecvBuffer inboundBuffer, ref Requests requests, int systemHeadersSize);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate int SendDelegate(ref NetworkPipelineContext ctx,
+    ref InboundSendBuffer inboundBuffer, ref Requests requests, int systemHeadersSize);
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+public delegate void InitializeConnectionDelegate(
+    byte* staticInstanceBuffer, int staticInstanceBufferLength,
+    byte* sendProcessBuffer, int sendProcessBufferLength,
+    byte* recvProcessBuffer, int recvProcessBufferLength,
+    byte* sharedProcessBuffer, int sharedProcessBufferLength);</code></pre>
+      <p>每个 stage 在一次调用里会拿到 <code>NetworkPipelineContext</code>，其中关键缓冲字段如下：</p>
+      <ul>
+        <li><code>staticInstanceBuffer</code>：所有连接、所有 pipeline 共享的只读配置区（由 <code>StaticInitialize</code> 写入）。</li>
+        <li><code>internalProcessBuffer</code>：当前方向的每连接暂存区；发送时对应 <code>SendCapacity</code>，接收时对应 <code>ReceiveCapacity</code>。</li>
+        <li><code>internalSharedProcessBuffer</code>：发、收两个方向共享的每连接状态（<code>SharedStateCapacity</code>）。可靠 stage 的发送历史与接收位图就放在这类区域中。</li>
+        <li><code>header</code>：一个 <code>DataStreamWriter</code>，指向本 stage 在包上分到的头部切片；发送时写入，接收时读取。</li>
+        <li><code>accumulatedHeaderCapacity</code>：当前 stage 之前各 stage 头部容量之和；<code>maxMessageSize</code> 是当前连接路径 MTU 估算；<code>timestamp</code> 是当前帧时间。</li>
+      </ul>
+      <p>所有处理缓冲都是原始字节指针，stage 需要自己按结构体布局读写（例如 <code>UnsafeUtility.AsRef&lt;T&gt;(ptr)</code> 或强制转换）。<code>InitializeConnection</code> 在连接建立时为每条 pipeline 的每个连接清零并初始化这些区域（<span class="src-ref">NetworkPipeline.cs L807-861</span>），所以 stage 不能假设新连接的处理缓冲是某种非零初值。</p>
+
+      <h2 id="builtin">内置 stage 与注册顺序</h2>
+      <p><code>NetworkPipelineProcessor</code> 的构造函数在驱动创建时无条件注册以下 stage（<span class="src-ref">NetworkPipeline.cs L750-758</span>）：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Stage 类型</th><th>Header 容量</th><th>关键容量 / 作用</th></tr></thead>
+          <tbody>
+            <tr><td><code>NullPipelineStage</code></td><td>0 B</td><td>收发都直接返回成功，仅用于占位或创建独立“通道”；详见 <span class="src-ref">Runtime/Pipelines/NullPipelineStage.cs L1-51</span></td></tr>
+            <tr><td><code>FragmentationPipelineStage</code></td><td>2 B（<code>FRAGMENTATION_DEBUG</code> 时 6 B）</td><td>把大于 MTU 的 payload 分片；默认 <code>PayloadCapacity = 4096</code>；2B 头里 2 位为 First/Last 标志、14 位为序列号（<span class="src-ref">FragmentationPipelineStage.cs L30-42、L213-228</span>）</td></tr>
+            <tr><td><code>ReliableSequencedPipelineStage</code></td><td>8 B + ACK 掩码字节数</td><td>默认窗口 32 → mask 4B → 总头 12B；提供 ACK、重传、去重、按序交付。窗口计算见 <span class="src-ref">ReliableSequencedPipelineStage.cs L37-52</span> 与 <span class="src-ref">ReliableUtility.cs L372-382</span></td></tr>
+            <tr><td><code>UnreliableSequencedPipelineStage</code></td><td>2 B</td><td>只加 <code>ushort</code> 序列号，丢弃比已交付序号更旧的数据报，不重传、不缓存乱序</td></tr>
+            <tr><td><code>SimulatorPipelineStage</code></td><td>0 B</td><td>逐 pipeline 模拟延迟、抖动、丢包、重复；状态在共享/收发缓冲中，参数来自 <code>GetSimulatorStageParameters()</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>注册接口 <code>RegisterPipelineStage&lt;T&gt;(T stage, NetworkSettings settings)</code> 先根据 <code>StaticSize</code> 把静态缓冲向上按 16 字节扩容，再调用 <code>stage.StaticInitialize(...)</code>，把返回的描述符追加到 <code>m_StageStructs</code>，同时把类型哈希追加到 <code>m_StageIds</code>（<span class="src-ref">NetworkPipeline.cs L784-805</span>）。驱动公开的 <code>RegisterPipelineStage&lt;T&gt;()</code> 只是它的门面并要求尚未 <code>Bind</code>。</p>
+
+      <h2 id="validate">CreatePipeline：校验、容量累加与 1-based 编号</h2>
+      <pre data-title="Runtime/NetworkPipeline.cs L863-931（核心逻辑）"><code class="language-csharp">[Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
+private void ValidateStages(NativeArray&lt;NetworkPipelineStageId&gt; stages)
+{
+    // 若 Reliable 出现在 Fragmentation 之前（fragmentedIndex > reliableIndex）则抛异常
+    if (reliableIndex >= 0 &amp;&amp; fragmentedIndex >= 0 &amp;&amp; fragmentedIndex > reliableIndex)
+        throw new InvalidOperationException(
+            "Cannot create pipeline with ReliableSequenced followed by Fragmentation stage. Should reverse their order.");
+}
+
+public NetworkPipeline CreatePipeline(NativeArray&lt;NetworkPipelineStageId&gt; stages)
+{
+    // 检查已创建数量 &gt; 255、ValidateStages(stages)（仅开启 Collections Checks 时）
+    for (int i = 0; i &lt; stages.Length; i++)
+    {
+        var stageIndex = m_StageIds.IndexOf(stages[i]);
+        // 找不到则抛 "Trying to create pipeline with invalid stage."
+        m_PipelineStagesIndices.Add(stageIndex);
+        m_AccumulatedHeaderCapacity.Add(headerCap);
+        receiveCap += (ReceiveCapacity + 7) &amp; ~7;
+        sendCap    += (SendCapacity + 7) &amp; ~7;
+        headerCap  += HeaderCapacity;
+        sharedCap  += (SharedStateCapacity + 7) &amp; ~7;
+        if (payloadCap == 0) payloadCap = PayloadCapacity;
+    }
+    m_Pipelines.Add(pipeline);
+    return new NetworkPipeline { Id = m_Pipelines.Length };   // 1-based；0 保留给 Null
+}</code></pre>
+      <div class="callout warn">
+        <p><strong>校验只在开发/编辑器构建生效：</strong><code>ValidateStages</code> 标记了 <code>[Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]</code>，而 255 条上限、未知 stage 的检查也在 <code>#if ENABLE_UNITY_COLLECTIONS_CHECKS</code> 里。发布版里错误顺序或无效 stage 可能不会抛出清晰异常，而是产生越界或难查的协议错误。把 pipeline 定义集中在一处启动代码，并确保双端顺序一致。</p>
+        <p><strong>为什么 Fragmentation 必须在 Reliable 前面？</strong>源码注释（L876-877）说明：Reliable 不能处理大于 MTU 的包。先分片，可靠层才能对每个分片编号、确认与重传；若先可靠再分片，可靠层会试图把超大消息塞进单个数据报。实验里故意反过来会立刻变红。</p>
+      </div>
+      <p>另外两个数量边界：<code>NetworkPipeline.Null</code> 是 <code>Id = 0</code> 的默认值，表示不经过任何 stage（但仍有一个 pipeline 字节 <code>0</code> 随包发送，用于顶层分流）；真正通过 <code>CreatePipeline</code> 创建的 pipeline 从 1 开始编号，最多 255 条。如果收到包的 pipelineId 为 0 或大于本端已创建数量，接收路径会报错并丢弃：<em>“Possible mismatch between pipeline definitions on each end of the connection.”</em>（<span class="src-ref">NetworkPipeline.cs L1072-1086</span>）。</p>
+
+      <h2 id="send-receive-flow">发送正序、接收逆序：头部与 resume 的位置</h2>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">发送方向 · i = 0 → N-1</div><div class="fn-t">Stage 0 → Stage 1 → … → Stage N-1</div><div class="fn-d"><code>ProcessPipelineSend</code> 从 <code>startStage</code> 递增遍历；每层拿到自己的 <code>ctx.header</code> 切片与处理缓冲（<span class="src-ref">NetworkPipeline.cs L528-564</span>）</div></div>
+          <div class="flow-arrow">↕</div>
+          <div class="flow-node"><div class="fn-k">接收方向 · i = N-1 → 0</div><div class="fn-t">Stage N-1 → … → Stage 1 → Stage 0</div><div class="fn-d"><code>Receive</code> 以 <code>startStage = NumStages - 1</code> 进入 <code>ProcessReceiveStagesFrom</code>，递减遍历；成功后 <code>PushDataEvent</code>（<span class="src-ref">NetworkPipeline.cs L1072-1156</span>）</div></div>
+        </div>
+        <div class="diagram-caption">图 2-2　同一条 pipeline 内，发送按声明顺序、接收按相反顺序。每层头部容量之和就是 <code>SendHeaderCapacity</code>。</div>
+      </div>
+      <p>一次发送调用的完整循环由 <code>ProcessPipelineSend</code> 负责：它先把 <code>startStage</code> 之前的缓冲偏移与头部空间“快进”跳过，然后从 <code>startStage</code> 跑到最后一层；如果某层在 <code>inboundBuffer.bufferWithHeadersLength == 0</code> 时表示“这包的数据已经被我消费/改写了”，就提前结束，避免后续 stage 处理空包。若 stage 设置了 <code>Resume</code>，它会把该 stage 下标放进 <code>resumeQ</code>，外层 <code>while(true)</code> 重新从该 stage 开始并传入新缓冲。可靠层发送延迟 ACK、或接收时一次交付多个缓存包，都依赖这套重复进入机制。</p>
+      <p>接收失败有显式终止信号：stage 把 <code>inboundBuffer.buffer</code> 设为 <code>null</code>（例如头部损坏、认证失败、包被丢弃），循环立刻 <code>break</code>，不会继续往上层交付，也不会 <code>PushDataEvent</code>。如果只是暂存乱序包，接收 stage 会消耗掉缓冲并让循环自然结束，但不会发出数据事件。</p>
+
+      <h2 id="code">创建并使用 pipeline</h2>
+      <pre data-title="创建 pipeline 并发送数据"><code class="language-csharp">using Unity.Collections;
+using Unity.Networking.Transport;
+
+// 1. 先创建驱动（不要 Bind，也不要有任何连接）
+using var driver = NetworkDriver.Create();
+
+// 2. 用类型数组创建 pipeline：
+//    - 第 1 条：Reliable（固定头 12B，window 32）
+//    - 第 2 条：Fragmentation → Reliable（分片后再可靠交付）
+var reliable = driver.CreatePipeline(
+    typeof(ReliableSequencedPipelineStage));
+
+var fragmentedReliable = driver.CreatePipeline(
+    typeof(FragmentationPipelineStage),
+    typeof(ReliableSequencedPipelineStage));
+
+// 3. 之后才能 Bind / Connect；发送时显式指定 pipeline
+// driver.BeginSend(reliable, connection, out var writer);
+// writer.WriteInt(42);
+// driver.EndSend(writer);
+
+// 4. 不指定 pipeline 时等价于 NetworkPipeline.Null（Id = 0）
+// driver.BeginSend(connection, out var writer);
+Debug.Log($"Max header: {driver.MaxHeaderSize(reliable)} bytes");</code></pre>
+      <p>接收端不需要在 <code>PopEvent</code> 时猜 pipeline：<code>PopEvent(connection, out reader, out NetworkPipeline pipeline)</code> 会返回该事件使用的 pipeline；也可以按 pipeline 过滤。注意每条连接上每条 pipeline 的 stage 状态彼此独立，但双端必须按相同顺序创建同名 pipeline，否则 pipelineId 的含义会错位。</p>
+      <div class="callout tip">
+        <p><strong>经验规则：</strong>不可靠、只关心“最新值”的状态同步走 <code>NetworkPipeline.Null</code> 或 <code>UnreliableSequenced</code>；必须到达且按序的命令、聊天、生成事件走 <code>ReliableSequenced</code>；可能超过 MTU 的大消息把 <code>Fragmentation</code> 放在 <code>ReliableSequenced</code> <strong>之前</strong>。想验证丢包下的行为，可在可靠链前后合理位置加 <code>SimulatorPipelineStage</code>（它本身不做分片与可靠）。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>2.2 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>一条 pipeline 中 stage 的顺序为 <code>[A, B, C]</code>，发送和接收分别按什么顺序执行？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>发送 A→B→C，接收 C→B→A</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>发送 C→B→A，接收 A→B→C</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>两个方向都是 A→B→C</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>顺序由每条连接随机决定</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ProcessPipelineSend</code> 从 0 递增，<code>Receive</code> 从 <code>NumStages - 1</code> 递减，因此接收恰好把发送时逐层加上的头部与变换逆序还原。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>为什么 <code>ReliableSequenced</code> 后不能再接 <code>Fragmentation</code>？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>因为 Reliable 的头部太大了</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>因为 Reliable 无法处理超过 MTU 的包，必须先分片再可靠发送</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>因为 Fragmentation 只能在接收方向工作</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>因为两者共用同一个 stage id</button>
+          </div>
+          <div class="quiz-explain" hidden>源码注释明确写出：Reliable 不能处理大于 MTU 的包，因此必须先 Fragmentation 再 Reliable；ValidateStages 会拒绝相反顺序。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span><code>PayloadCapacity</code> 在一条多 stage pipeline 中如何决定？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>取所有 stage 中最大的值</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>取所有 stage 之和</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span>取第一个非 0 的 stage 值；全为 0 表示不限</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>始终等于 <code>NetworkParameterConstants.MaxMessageSize</code></button>
+          </div>
+          <div class="quiz-explain" hidden><code>if (payloadCap == 0) payloadCap = ...PayloadCapacity;</code>（NetworkPipeline.cs L911-914）——第一个非 0 的决定整条 pipeline 的 payload 上限。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>stage 的 Send 函数设置 <code>Requests.SendUpdate</code> 会怎样？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>发送路径记录该 stage，下一帧 <code>UpdateSend</code> 会再次调用它（即使应用没发新包）</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>立即抛出异常并断开连接</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>把当前包复制一份再发一次</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>只影响当前函数返回值，不会被驱动记住</button>
+          </div>
+          <div class="quiz-explain" hidden>发送路径会收集带 <code>Update</code> 的 stage，接收路径会收集 <code>Update</code> / <code>SendUpdate</code>。它们分别进入 <code>m_SendStageNeedsUpdate</code> 与 <code>m_ReceiveStageNeedsUpdate</code>，在之后的 <code>UpdateSend</code> / <code>UpdateReceive</code> 中被处理。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch2-overview.html"><span class="pg-dir">← 上一节</span><span class="pg-title">2.1 NetworkDriver 与 NetworkStack</span></a>
+      <a class="next" href="ch3-data.html"><span class="pg-dir">下一章 →</span><span class="pg-title">3.1 连接与端点数据结构</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

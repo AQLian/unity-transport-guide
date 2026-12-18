@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>附录 · 源码地图 · 术语 · 错误码 · 自测 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="Unity Transport 2.7.5 附录：Runtime 源码地图、核心术语表、DisconnectReason 与 StatusCode 错误码对照、2.5–2.7 版本变更要点、常见问题 FAQ 与综合自测。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="appendix">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch5-samples.html">5.2 官方示例源码剖析</a><span class="sep">/</span><span class="current">附录 · 源码地图 · 术语 · 错误码</span></nav>
+      <div class="page-kicker">附录 · 速查与自测</div>
+      <h1>附录：源码地图、术语表、错误码与综合自测</h1>
+      <p class="lead">这一页把全站内容压缩成可以随时回查的参考资料：按目录列出 v2.7.5 的核心源码文件与对应章节、解释高频术语、给出 <code>DisconnectReason</code> 与 <code>Error.StatusCode</code> 的完整取值表，并汇总 2.5–2.7 版本中与前面章节直接相关的变更。最后用一份综合自测检查你对整条数据通路的掌握程度。所有行号均以本仓库基线 <code>com.unity.transport</code> 2.7.5 为准。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">附录</span>
+        <span class="meta-pill">源码地图</span>
+        <span class="meta-pill">DisconnectReason</span>
+        <span class="meta-pill">StatusCode</span>
+        <span class="meta-pill">CHANGELOG</span>
+        <span class="meta-pill mono">~14 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>排查 Unity Transport 问题时先定位“问题发生在哪一层”：输入/配置在 <code>NetworkSettings</code>（3.3），连接与句柄在 <code>NetworkConnection</code>/<code>ConnectionList</code>（3.1），缓冲与队列在 <code>PacketsQueue</code>（3.2），帧内顺序在 <code>NetworkDriver.ScheduleUpdate</code>（4.1），可靠性在 <code>ReliableSequencedPipelineStage</code>（4.2），socket 与批量收发在 <code>UDPNetworkInterface</code>（4.3），扩展契约在 <code>NetworkPipeline</code> 与 <code>INetworkInterface.cs</code>（5.1）。错误码分两套：连接事件里的<strong>断连原因</strong>是 <code>DisconnectReason</code>（<code>byte</code>，在 <code>Disconnect</code> 事件的 <code>DataStreamReader</code> 里读 1 字节）；API 返回值和接收错误用 <code>Error.StatusCode</code>（负整数）。</p>
+      </div>
+
+      <h2 id="source-map">源码地图：Runtime 核心文件</h2>
+      <p>下表按“职责分组”列出本站在正文里直接引用或依赖的主要文件。路径均相对包根目录；<code>Runtime/</code> 下还有 Relay、TLS、Analytics、Utilities 等目录，这里只列主线。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>文件</th><th>核心类型 / 职责</th><th>对应章节</th></tr></thead>
+          <tbody>
+            <tr><td><code>Runtime/NetworkDriver.cs</code></td><td><code>NetworkDriver</code> 与 <code>NetworkDriver.Concurrent</code>：<code>Create</code>、<code>ScheduleUpdate</code>、<code>Bind/Listen/Connect/Accept</code>、<code>BeginSend/EndSend</code>、<code>PopEvent</code>、<code>RegisterPipelineStage</code>、<code>CreatePipeline</code>、统计接口。</td><td>2.1、4.1、5.1</td></tr>
+            <tr><td><code>Runtime/NetworkStack.cs</code></td><td>按 <code>NetworkSettings</code> 装配分层栈：连接层、pipeline、模拟器、接口层、收发队列与事件队列。</td><td>2.1、2.2</td></tr>
+            <tr><td><code>Runtime/NetworkDriverSender.cs</code>、<code>NetworkDriverReceiver.cs</code></td><td>接收缓冲、事件入队、<code>PushDataEvent</code>/<code>PushDisconnectEvent</code> 等；驱动每帧消费事件的来源。</td><td>2.1、4.1</td></tr>
+            <tr><td><code>Runtime/Layers/*.cs</code></td><td><code>TopLayer</code>、<code>SimpleConnectionLayer</code>、<code>NetworkInterfaceLayer</code>、<code>BottomLayer</code>、<code>SimulatorLayer</code>、<code>WebSocketLayer</code>、<code>StreamSegmentationLayer</code> 等；pipeline 首字节分流在 <code>TopLayer</code>。</td><td>2.1、4.1</td></tr>
+            <tr><td><code>Runtime/INetworkLayer.cs</code></td><td><code>INetworkLayer</code>、<code>SendJobArguments</code>、<code>ReceiveJobArguments</code>：每一层暴露给上层的调度契约。</td><td>4.1、5.1</td></tr>
+            <tr><td><code>Runtime/PacketsQueue.cs</code>、<code>PacketProcessor.cs</code>、<code>PacketBuffer.cs</code>、<code>PacketMetadata.cs</code></td><td>预分配固定大小缓冲池与空闲列表；<code>PacketProcessor</code> 是槽位中的 payload 切片视图（<code>Length</code>、<code>Offset</code>、<code>Drop()</code>、<code>SetUnsafeMetadata</code>）。</td><td>3.2、4.3</td></tr>
+            <tr><td><code>Runtime/ConnectionId.cs</code>、<code>ConnectionToken.cs</code>、<code>NetworkConnection.cs</code>、<code>ConnectionList.cs</code>、<code>ConnectionDataMap.cs</code></td><td>连接 ID 与代际版本、连接空闲槽位复用、按连接存放 pipeline 数据；<code>NetworkConnection</code> 的 <code>IsCreated</code>、<code>PopEvent</code>、<code>Disconnect</code> 以及 <code>DisconnectReason</code>/<code>StatusCode</code>。</td><td>3.1、附录</td></tr>
+            <tr><td><code>Runtime/NetworkEndpoint.cs</code>、<code>NetworkEventQueue.cs</code></td><td>IPv4/IPv6/Any/Loopback 端点与解析；事件队列（每连接的事件流与 <code>DataStreamReader</code>）。</td><td>3.1、4.1</td></tr>
+            <tr><td><code>Runtime/NetworkSettings.cs</code>、<code>NetworkParams.cs</code></td><td><code>NetworkSettings</code> 的类型哈希 + 字节缓冲参数存储、<code>GetNetworkConfigParameters</code>、<code>WithNetworkConfigParameters</code>、Reliable/Fragmentation/Simulator 参数结构。</td><td>3.3</td></tr>
+            <tr><td><code>Runtime/NetworkPipeline.cs</code></td><td><code>NetworkPipeline</code>、<code>NetworkPipelineStage</code>、<code>Requests</code> 与三个委托、<code>INetworkPipelineStage</code>、<code>NetworkPipelineProcessor</code> 的注册/创建/收发驱动。</td><td>2.2、4.1、5.1</td></tr>
+            <tr><td><code>Runtime/Pipelines/ReliableSequencedPipelineStage.cs</code>、<code>UnreliableSequencedPipelineStage.cs</code>、<code>FragmentationPipelineStage.cs</code>、<code>SimulatorPipelineStage.cs</code>、<code>NullPipelineStage.cs</code></td><td>内置 stage 实现：可靠有序、不可靠有序（去重）、分片、网络模拟器、空实现模板；可靠协议核心在 <code>ReliableUtility.cs</code>。</td><td>2.2、4.2、5.1</td></tr>
+            <tr><td><code>Runtime/INetworkInterface.cs</code>、<code>UDPNetworkInterface.cs</code>、<code>WebSocketNetworkInterface.cs</code>、<code>IPCNetworkInterface.cs</code>、<code>TCPNetworkInterface.cs</code>、<code>NetworkInterfaceUnmanagedWrapper.cs</code></td><td>最低层接口契约与内置实现：UDP 经 Baselib 批量收发、WebSocket/TCP 承载、<code>WrapToUnmanaged</code> 托管包装。</td><td>4.3、5.1</td></tr>
+            <tr><td><code>Runtime/MultiNetworkDriver.cs</code>、<code>UnderlyingConnectionList.cs</code></td><td>把多个 <code>NetworkDriver</code> 合并为一个调度入口，服务器可同时监听多种接口。</td><td>5.2</td></tr>
+            <tr><td><code>Runtime/OperationResult.cs</code></td><td>非托管错误码 + 标签，用于在 Job 中记录错误（如 <code>ReceiveJobArguments.Result</code>，最终反映到 <code>NetworkDriver.ReceiveErrorCode</code>）。</td><td>4.3、5.2</td></tr>
+            <tr><td><code>Runtime/Analytics/*.cs</code></td><td>2.7.0 新增统计：<code>DriverStatistics</code>、<code>ConnectionStatistics</code>、带宽与包长统计。</td><td>附录版本变更</td></tr>
+            <tr><td><code>package.json</code>、<code>CHANGELOG.md</code></td><td>版本 2.7.5、Unity 2022.3、依赖版本与四个 Samples 清单；2.5–2.7 的变更与修复记录。</td><td>首页、附录</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="glossary">术语表</h2>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">A</span>
+          <h3>Endpoint 与绑定</h3>
+          <p><code>NetworkEndpoint</code>：地址 + 端口 + 地址族（<code>AnyIpv4</code>、<code>LoopbackIpv4</code> 等）；<code>Bind(endpoint)</code> 让接口占用本地端口并返回 0 或负错误码，<code>LocalEndpoint</code> 返回实际绑定到的地址与端口（含端口 0 被系统分配后的真实端口）。<code>Listen()</code> 在 UDP 上直接返回 0，由上层连接层决定谁被 <code>Accept</code>。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">C</span>
+          <h3>Connection 句柄与槽位</h3>
+          <p><code>NetworkConnection</code> 是轻量结构体句柄（内部含 <code>ConnectionId</code> 等）；<code>IsCreated</code> 在断开或置 <code>default</code> 后为 <code>false</code>。连接槽位会被复用，代际编号（version）防止旧句柄误指向新连接；旧 API 混淆时可能得到 <code>NetworkIdMismatch</code>/<code>NetworkVersionMismatch</code>。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">Q</span>
+          <h3><code>PacketsQueue</code> 与 <code>PacketProcessor</code></h3>
+          <p><code>PacketsQueue</code> 是启动时预分配的固定容量缓冲池 + 整数队列 + 空闲列表，<code>EnqueuePacket</code> 从空闲列表取槽位，<code>Clear</code> 批量归还。<code>PacketProcessor</code> 是某槽位的 payload 切片视图：<code>Length</code> 为 0 表示丢弃（<code>Drop()</code>），最终由清空队列统一释放。<code>Capacity</code> 由 <code>sendQueueCapacity</code>/<code>receiveQueueCapacity</code> 等参数在创建驱动时决定。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">P</span>
+          <h3>Pipeline 与 Stage</h3>
+          <p><code>NetworkPipeline</code> 是创建时得到的 1-based 句柄，<code>NetworkPipeline.Null</code>（Id 0）为直通；stage 按发送顺序排列、接收时反序执行。每个自定义 stage 由 <code>INetworkPipelineStage.StaticInitialize</code> 返回一个 <code>NetworkPipelineStage</code>，其中声明收/发/共享/头容量与可选 <code>PayloadCapacity</code>，并通过 <code>Requests</code>（<code>Resume/Update/SendUpdate/Error</code>）驱动后续重入。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3>ReliableSequenced 与窗口</h3>
+          <p>可靠有序 stage 用序列号、ACK 掩码/窗口与超时重传保证可靠有序；2.6.0 起窗口可超过 64（技术上最大 2040，推荐 ≤256），配置窗口会向上取整到 8 的倍数。创建 pipeline 时，<strong>Fragmentation 必须排在 ReliableSequenced 之前</strong>：如果发送顺序里 Reliable 在前、Fragmentation 在后，<code>ValidateStages</code> 会抛 <em>“Cannot create pipeline with ReliableSequenced followed by Fragmentation stage. Should reverse their order.”</em>，原因是可靠 stage 无法处理超过 MTU 的包（<span class="src-ref">NetworkPipeline.cs L863-880</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">B</span>
+          <h3>Burst 与函数指针</h3>
+          <p>Stage 回调是无托管函数指针（<code>TransportFunctionPointer&lt;T&gt;</code>），回调方法需要 <code>[BurstCompile(DisableDirectCall = true)]</code> 与 <code>[MonoPInvokeCallback(typeof(...))]</code>。所有传入 Job 的数据必须是 unmanaged 或 Native 容器；静态配置存在 <code>staticInstanceBuffer</code>（所有连接共享），每连接状态存在收发与共享 process buffer。</p>
+        </div>
+      </div>
+      <div class="callout tip">
+        <p><strong>为什么是这个顺序：</strong><code>CreatePipeline</code> 的参数按<strong>发送顺序</strong>排列，接收时逆序执行。<code>FragmentationPipelineStage</code> 声明了 <code>PayloadCapacity</code>，在发送方向上先把超大消息切成分片，之后 <code>ReliableSequencedPipelineStage</code> 才为每个分片编号、确认与重传；接收方向则先由可靠层还原每个分片，再交给分片层重组。反过来配置时可靠层会看到超过 MTU 的原始消息而无法正确处理，因此源码在编辑器检查中直接拒绝（<span class="src-ref">NetworkPipeline.cs L863-880、L899-915</span>；详细分析见 2.2 节与 4.2 节）。</p>
+      </div>
+
+      <h2 id="disconnect-reason">断连原因：<code>NetworkEvent.Type.Disconnect</code> 读出的 1 字节</h2>
+      <p>当 <code>PopEvent</code>/<code>PopEventForConnection</code> 返回 <code>Disconnect</code> 时，传入的 <code>DataStreamReader</code> 可以用来读取一个字节的 <code>DisconnectReason</code> 枚举值（<span class="src-ref">Runtime/NetworkConnection.cs L9-61</span>）。枚举注释说明，它与 Netcode for Entities 的 <code>NetworkStreamDisconnectReason</code> 保持同步，因此 4、5 两个值被预留，新值从 6 开始。</p>
+      <pre data-title="Runtime/NetworkConnection.cs L14-61（DisconnectReason）"><code class="language-csharp">public enum DisconnectReason : byte
+{
+    Default               = 0,   // 内部默认值，不应使用
+    Timeout               = 1,   // 因不活动而超时断开
+    MaxConnectionAttempts = 2,   // 连接未能建立（达到 maxConnectAttempts，服务器不可达）
+    ClosedByRemote        = 3,   // 被远端主动关闭
+
+    // 4 和 5 已被 Netcode for Entities 占用（协议版本错误 / 无效 RPC）
+
+    AuthenticationFailure = 6,   // DTLS 或 WebSocket TLS 认证失败（如证书错误）
+    ProtocolError         = 7,   // 底层协议错误（意外 socket 错误、TCP 流畸形等），通常不可恢复
+    [Obsolete] Count      = 8,   // 已废弃，不会再返回
+    HostNotFound          = 9,   // 用主机名连接但 DNS 解析失败
+}</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>值</th><th>名称</th><th>触发场景</th><th>应用侧处理建议</th></tr></thead>
+          <tbody>
+            <tr><td>0</td><td><code>Default</code></td><td>内部占位，正常不应读到。</td><td>若读到按未知原因记录日志。</td></tr>
+            <tr><td>1</td><td><code>Timeout</code></td><td>连接长时间没有任何数据/心跳，超过配置的断连超时（<code>disconnectionTimeoutMs</code>）。</td><td>清理该连接状态；客户端按策略重连。</td></tr>
+            <tr><td>2</td><td><code>MaxConnectionAttempts</code></td><td>握手阶段多次重试仍未收到响应，达到 <code>maxConnectAttempts</code>（2.7.5 起 DTLS 证书错误已改为 <code>AuthenticationFailure</code>）。</td><td>提示服务器不可达或网络不通，可重试。</td></tr>
+            <tr><td>3</td><td><code>ClosedByRemote</code></td><td>对端调用 <code>Disconnect</code> 主动关闭。</td><td>通常为正常关闭；服务器关闭房间等场景可停止重连。</td></tr>
+            <tr><td>4 / 5</td><td>（保留）</td><td>被 Netcode for Entities 使用，本包不会返回。</td><td>不要自定义含义。</td></tr>
+            <tr><td>6</td><td><code>AuthenticationFailure</code></td><td>DTLS 或 WSS 的证书/认证校验失败（2.7.x 起错误归因到此值）。</td><td>检查证书、时间与安全参数配置，不要盲目重试。</td></tr>
+            <tr><td>7</td><td><code>ProtocolError</code></td><td>底层 socket 意外错误、TCP 流畸形等不可恢复的协议错误。</td><td>记录并清理连接；排查版本/协议不一致。</td></tr>
+            <tr><td>8</td><td><code>Count</code>（Obsolete）</td><td>不再使用。</td><td>忽略。</td></tr>
+            <tr><td>9</td><td><code>HostNotFound</code></td><td>以域名连接时 DNS 查询失败或主机不存在（2.7.0 起 <code>CheckHostnameLookupStatus</code> 废弃，改由连接事件与 <code>HostNotFound</code> 表达）。</td><td>提示用户检查地址/DNS，可稍后重试。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="status-code">API 错误码：<code>Error.StatusCode</code></h2>
+      <p><code>Error.StatusCode</code> 是负整数，成功为 <code>0</code>；<code>Bind</code>、<code>Listen</code>、<code>Connect</code>、<code>BeginSend</code>、<code>EndSend</code> 等返回它，<code>ReceiveJobArguments.Result</code> 也会经由 <code>NetworkDriver.ReceiveErrorCode</code> 暴露接收侧错误（<span class="src-ref">Runtime/NetworkConnection.cs L63-114</span>）。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>值</th><th>名称</th><th>含义（源码注释）</th><th>常见来源</th></tr></thead>
+          <tbody>
+            <tr><td>0</td><td><code>Success</code></td><td>操作成功。</td><td>正常返回。</td></tr>
+            <tr><td>-1</td><td><code>NetworkIdMismatch</code></td><td>连接无效（connection is invalid）。</td><td>使用了已失效/错误的连接句柄。</td></tr>
+            <tr><td>-2</td><td><code>NetworkVersionMismatch</code></td><td>连接无效，通常因使用已关闭的连接。</td><td>连接槽位已被复用后的旧句柄。</td></tr>
+            <tr><td>-3</td><td><code>NetworkStateMismatch</code></td><td>当前连接状态不适合所请求的操作。</td><td>在 Connecting/Disconnected 状态发送数据。</td></tr>
+            <tr><td>-4</td><td><code>NetworkPacketOverflow</code></td><td>数据包超过支持的容量。</td><td>写入超过 <code>DataStreamWriter.Capacity</code> 或 pipeline 头部容量不足。</td></tr>
+            <tr><td>-5</td><td><code>NetworkSendQueueFull</code></td><td>发送队列已满，包未能入队。</td><td>发送速度快于网络/驱动刷新速度，或设计容量过小。</td></tr>
+            <tr><td>-6</td><td><code>NetworkHeaderInvalid</code>（Obsolete）</td><td>已废弃，不再返回。</td><td>旧代码兼容检查。</td></tr>
+            <tr><td>-7</td><td><code>NetworkDriverParallelForErr</code></td><td>尝试在多个 Job 中同时处理同一连接。</td><td>并行 Job 中未正确使用 <code>Concurrent</code> 视图或并发处理同一连接。</td></tr>
+            <tr><td>-8</td><td><code>NetworkSendHandleInvalid</code></td><td><code>DataStreamWriter</code> 无效。</td><td><code>BeginSend</code> 失败后仍使用返回的 writer，或重复 <code>EndSend</code>。</td></tr>
+            <tr><td>-9</td><td><code>NetworkArgumentMismatch</code>（Obsolete）</td><td>已废弃，不再返回。</td><td>旧代码兼容检查。</td></tr>
+            <tr><td>-10</td><td><code>NetworkReceiveQueueFull</code></td><td>接收队列已满，消息无法接收；只通过 <code>NetworkDriver.ReceiveErrorCode</code> 暴露。</td><td>应用不消费事件或 <code>Update</code> 跟不上收包速度。</td></tr>
+            <tr><td>-11</td><td><code>NetworkSocketError</code></td><td>底层 socket 错误。</td><td>绑定失败、socket 不可恢复失败（如 <code>UDPNetworkInterface</code> 重建超限），经由 <code>ReceiveErrorCode</code> 或 <code>Bind</code> 返回。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>怎么读断连原因：</strong>读到 <code>NetworkEvent.Type.Disconnect</code> 后，不要直接丢弃 <code>stream</code>，例如 <code>var reason = (Error.DisconnectReason)stream.ReadByte();</code>。但并非所有 <code>Disconnect</code> 事件都保证带有可读字节（例如本地主动 <code>Disconnect</code> 后的事件、某些内部关闭路径），所以读取前建议检查 <code>stream.Length</code>/可读长度；这点在示例源码中没有演示，属于应用侧应补的健壮性检查。详细字段定义以 <code>Runtime/NetworkConnection.cs</code> 为准。</p>
+      </div>
+
+      <h2 id="changelog">版本变更速览（2.5 → 2.7.5）</h2>
+      <p>基线上 <code>package.json</code> 声明版本 <code>2.7.5</code>、最低 Unity <code>2022.3</code>，依赖 <code>com.unity.collections 2.2.1</code>、<code>com.unity.burst 1.8.24</code>、<code>com.unity.mathematics 1.3.2</code>（<span class="src-ref">package.json L2-11</span>）。<code>CHANGELOG.md</code> 中与前面章节最相关的记录：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>版本 / 日期</th><th>变更要点</th><th>关联章节</th></tr></thead>
+          <tbody>
+            <tr><td><code>2.7.5</code><br>2026-11-09</td><td>• 修复已无远端对端的 UDP 连接继续发包最终耗尽接收队列、导致服务器再也收不到包的问题。<br>• iOS 应用在后台一段时间、系统关闭 UDP socket 后正确重建 socket，避免驱动看似停止收包。<br>• DTLS 因证书错误失败时，断连原因报 <code>AuthenticationFailure</code> 而非 <code>MaxConnectionAttempts</code>。<br>• 修复模拟器在同帧发送、设置发送延迟且无抖动时重排包的问题。<br>• 修复 DTLS 在 re-homing（本地 IP 变化）后可能无法重建连接的问题。<br>• 修复 WebSocket 代码中的栈破坏漏洞与收到非法握手消息后的越界访问。</td><td>4.2、4.3、附录错误码</td></tr>
+            <tr><td><code>2.7.0</code><br>2026-02-25</td><td>• 新增 <code>NetworkDriver.GetStatistics</code>（会话级带宽/包长统计）与 <code>GetConnectionStatistics</code>（单连接延迟、丢包、重复等）。<br>• <code>NetworkEndpoint.Parse</code>/<code>TryParse</code> 新增 <code>FixedString128Bytes</code> 重载，可在 Burst 中使用。<br>• <code>SetAcceptPayload</code> 可在接受连接时附带任意 payload，客户端在 <code>Connect</code> 事件的 <code>DataStreamReader</code> 中读取。<br>• 修复瞬时 socket 错误被当作 socket 损坏而触发无谓重建的问题（对应 4.3 节全失败探测逻辑）。<br>• 修复 <code>ReliableSequencedPipelineStage</code> 窗口大于 64 且同包多次重传时的包损坏 bug。</td><td>4.2、4.3、5.1</td></tr>
+            <tr><td><code>2.6.0</code><br>2025-09-24</td><td>• 可靠 pipeline 窗口可超过 64：技术上最大 2040，官方强烈建议 ≤256；配置窗口内部向上取整到 8 的倍数。<br>• 新增 <code>NetworkDriver.GetMaxSupportedPayloadSize</code>。<br>• 移除 <code>com.unity.logging</code> 集成，日志只走 <code>Debug.Log</code>。<br>• 修复 MTU 发现关闭时仍设置 DF 位的问题（与 4.3 节 <code>SetDontFragmentBit</code> 相关）。<br>• <code>GetMaxSupportedMessageSize</code> 失败时返回映射自 <code>Error.StatusCode</code> 的不同负值。</td><td>3.3、4.2、4.3</td></tr>
+            <tr><td><code>2.5.x</code><br>2025</td><td>• 新增 Path MTU 发现（2.5.0），<code>GetMaxSupportedMessageSize(connection)</code> 可查；2.5.1 起默认关闭。<br>• 2.5.2 起不再在 <code>Dispose</code> 忘记调用时兜底关闭 socket，必须显式释放驱动（示例均在 <code>OnDestroy</code> 调用 <code>Dispose</code>）。<br>• 2.5.2 起 <code>disconnectionTimeoutMs = 0</code> 表示彻底禁用断连超时。</td><td>3.3、4.3、5.2</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <p><strong>如何对照自己的工程：</strong>在 Unity 的 <code>Packages/manifest.json</code> 里确认 <code>com.unity.transport</code> 的版本；不同小版本的修复会直接改变可观察行为（例如 2.6.0 的窗口取整、2.7.0 的 socket 重建判定、2.7.5 的 iOS 后台恢复）。排查线上问题时先核对版本，再决定是否套用本站的源码行号。</p>
+      </div>
+
+      <h2 id="faq">常见问题速查（FAQ）</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>现象 / 问题</th><th>先查哪里</th><th>结论</th></tr></thead>
+          <tbody>
+            <tr><td><code>Bind</code> 返回 <code>-11</code>（<code>NetworkSocketError</code>）并日志提示端口被占用。</td><td>4.3 节 <code>Bind</code>/<code>CreateSocket</code></td><td><code>AddressReuse.DoNotAllow</code>，同端口已被其他进程占用；或地址格式不对。服务器/客户端示例需确保只启动一个绑定 7777 的实例。</td></tr>
+            <tr><td><code>BeginSend</code> 返回 <code>-5</code>（<code>NetworkSendQueueFull</code>）。</td><td>3.2 节发送队列、<code>UDPNetworkInterface.FlushSendJob</code></td><td>发送队列容量在创建驱动时由 <code>NetworkConfigParameters.sendQueueCapacity</code> 固定；每帧必须 <code>ScheduleUpdate</code> 推动发送并清空已完成槽位，否则队列会涨满。</td></tr>
+            <tr><td>收不到包，<code>ReceiveErrorCode</code> 为 <code>-10</code> 或 <code>-11</code>。</td><td>3.2 节接收队列、4.3 节 <code>ReceiveJob</code></td><td><code>-10</code>：事件/接收队列满，应用消费太慢或容量太小；<code>-11</code>：socket 失败（含重建达到上限或被系统关闭），看日志是否出现 <em>“Unrecoverable socket failure…”</em>。</td></tr>
+            <tr><td>调用 <code>CreatePipeline</code> 抛 <em>“Pipelines can't be created after establishing connections.”</em></td><td>5.1 节注册顺序</td><td>必须按 Create → <code>RegisterPipelineStage</code> → <code>CreatePipeline</code> → Bind/Connect 的顺序完成；连接建立后不能再建 pipeline。</td></tr>
+            <tr><td>IL2CPP 包里自定义 stage 调用崩溃或 AOT 编译报错。</td><td>5.1 节回调标注、<code>NullPipelineStage.cs</code></td><td>检查三个回调是否同时标了 <code>[BurstCompile(DisableDirectCall = true)]</code> 与 <code>[MonoPInvokeCallback(typeof(...))]</code>，以及结构体是否 unmanaged。</td></tr>
+            <tr><td>想改最大包长或队列容量，运行时改 <code>NetworkSettings</code> 无效。</td><td>3.3 节、4.3 节 <code>Initialize</code></td><td><code>NetworkDriver.Create</code> 时已深拷贝 settings 并按参数分配缓冲；要改必须在创建驱动前，或重建驱动。</td></tr>
+            <tr><td>WebGL 构建里 <code>UDPNetworkInterface</code> 不可用。</td><td>4.3 节、5.2 节 CrossPlay</td><td>该类型在 <code>UNITY_WEBGL &amp;&amp; !UNITY_EDITOR</code> 下不编译；WebGL 运行时默认用 <code>IPCNetworkInterface</code>，跨公网 WebGL 客户端应使用 <code>WebSocketNetworkInterface</code>。</td></tr>
+            <tr><td>收到 <code>Disconnect</code> 但不知道原因。</td><td>本章错误码表、4.2 节</td><td>从事件附带的 <code>DataStreamReader</code> 读取 1 字节 <code>DisconnectReason</code>：<code>Timeout</code>、<code>MaxConnectionAttempts</code>、<code>ClosedByRemote</code>、<code>AuthenticationFailure</code>、<code>HostNotFound</code> 等。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="recap">全站回顾：一条数据包的完整旅程</h2>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row"><span class="l-idx">应用</span><span class="l-name">BeginSend / DataStreamWriter / EndSend</span><span class="l-tag">写入 payload 并选择 pipeline（或 NetworkPipeline.Null）</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">Pipeline</span><span class="l-name">Send 回调依次执行，写头、序号、重传状态</span><span class="l-tag">第 2、4 章：stage 函数指针、Requests、ReliableSequenced</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">队列</span><span class="l-name">TopLayer 写 pipeline 首字节；PacketsQueue 槽位承载 metadata + endpoint + payload</span><span class="l-tag">第 3、4 章：固定缓冲池与背压（-5 / -10）</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">接口</span><span class="l-name">UDPNetworkInterface 经 Baselib 批量 ScheduleSend / ScheduleRecv</span><span class="l-tag">第 4.3 节：socket 状态机、错误重建、端点转换</span></div>
+          <div class="layer-row direction-top"><span class="l-idx">接收</span><span class="l-name">ReceiveJob 批量 DequeueRecv → 指针原路反向：接口 → 队列 → 逆序 pipeline → 事件</span><span class="l-tag">第 4.1 节：ScheduleUpdate 帧内顺序与事件队列</span></div>
+          <div class="layer-row"><span class="l-idx">应用</span><span class="l-name">PopEvent / PopEventForConnection 读出 Connect、Data、Disconnect</span><span class="l-tag">第 5.2 节示例：主循环、Job 链、RTT 与跨协议服务器</span></div>
+        </div>
+        <div class="diagram-caption">图 A-1　从应用到 UDP socket 再回到应用的数据通路；下行是发送、上行是接收（示意，非等比）。</div>
+      </div>
+
+      <h2 id="quiz">综合自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>附录综合小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>一个连接在客户端触发 <code>Disconnect</code> 事件，最可能读到哪个 <code>DisconnectReason</code> 值来区分“服务器主动关闭”和“握手重试耗尽”？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span><code>ClosedByRemote = 3</code> 与 <code>MaxConnectionAttempts = 2</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span><code>Timeout = 1</code> 与 <code>Default = 0</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span><code>NetworkSendQueueFull = -5</code> 与 <code>NetworkStateMismatch = -3</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>这两个场景都只返回 <code>ProtocolError = 7</code></button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">NetworkConnection.cs L22-41</span>：<code>Timeout=1</code> 是不活动超时；<code>MaxConnectionAttempts=2</code> 是服务器不可达导致连接未建立；<code>ClosedByRemote=3</code> 是远端主动关闭；负数的是 <code>Error.StatusCode</code>，不是 <code>DisconnectReason</code>。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>下列哪组“现象 → 错误码”对应正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>发送队列满 → <code>NetworkReceiveQueueFull = -10</code>；接收队列满 → <code>NetworkSendQueueFull = -5</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>发送队列满 → <code>NetworkSendQueueFull = -5</code>；接收队列满 → <code>NetworkReceiveQueueFull = -10</code>；底层 socket 错误 → <code>NetworkSocketError = -11</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>包过大 → <code>NetworkStateMismatch = -3</code>；连接句柄无效 → <code>NetworkPacketOverflow = -4</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>在并行 Job 中并发处理同一连接 → <code>NetworkHeaderInvalid = -6</code></button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">NetworkConnection.cs L63-114</span>：-4 是 <code>NetworkPacketOverflow</code>；-5 是 <code>NetworkSendQueueFull</code>；-7 是 <code>NetworkDriverParallelForErr</code>；-10 是 <code>NetworkReceiveQueueFull</code>；-11 是 <code>NetworkSocketError</code>；-6 与 -9 已废弃。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>根据 2.6.0–2.7.5 的变更记录，下列哪项说法正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>2.6.0 把可靠 pipeline 窗口上限从 64 降到 32，并且不再对窗口大小取整</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>2.6.0 允许可靠窗口超过 64（技术最大 2040，建议 ≤256）且内部向上取整到 8 的倍数；2.7.0 新增驱动和连接统计 API；2.7.5 起 DTLS 证书错误会报 <code>AuthenticationFailure</code> 并修复了 iOS 后台 socket 重建</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>2.7.0 移除了 <code>NetworkDriver.GetStatistics</code>，并新增了对 <code>com.unity.logging</code> 的强制集成</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>2.5.2 开始如果忘记调用 <code>Dispose</code>，编辑器会自动兜底关闭所有 socket，不会再有任何泄漏</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">CHANGELOG.md L3-72、L88-95</span>：窗口规则出自 2.6.0（L64、L69）；统计 API 是 2.7.0 新增（L44-45）；移除 <code>com.unity.logging</code> 集成是 2.6.0（L68）；DTLS 证书错误归类与 iOS socket 重建出自 2.7.5；2.5.2 删除了未 <code>Dispose</code> 时的兜底关闭机制。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>你要给一个使用自定义 <code>MarkerStage</code> 的服务器加一条约定：不得在连接建立后再加新的 pipeline。下面哪项与源码约束一致？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>只要先调用 <code>CreatePipeline</code>，之后随时可以再调 <code>RegisterPipelineStage</code> 注册新 stage</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span><code>RegisterPipelineStage</code> 要求驱动已创建且尚未 <code>Bound</code>；<code>CreatePipeline</code> 要求驱动已创建且 <code>Connections.Count == 0</code>；所以必须在 <code>Create</code> 之后、<code>Bind</code>/<code>Connect</code> 之前一次性完成注册与创建</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>只有内置 stage 需要提前注册，自定义 stage 可以在任意时刻直接传给 <code>CreatePipeline</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>注册顺序没有限制，只要最后调用一次 <code>ScheduleUpdate</code> 即可生效</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">NetworkDriver.cs L801-810、L824-836；NetworkPipeline.cs L784-805、L882-903</span>：<code>RegisterPipelineStage</code> 检查 <code>IsCreated</code> 与 <code>!Bound</code>；<code>CreatePipeline</code> 检查 <code>IsCreated</code> 与 <code>m_NetworkStack.Connections.Count == 0</code>。未注册的自定义 stage 在 <code>CreatePipeline</code> 时会被判为 invalid stage。</div>
+        </div>
+      </div>
+
+      <div class="callout tip">
+        <p><strong>下一步：</strong>回到 <a href="index.html">学习地图</a> 按章节顺序复习，或打开 <a href="ch1-udp.html">1.1 UDP 数据报模型</a> 重新体验交互实验。源码基线：<code>C:\Users\lian\Desktop\com.unity.transport</code>（v2.7.5，Unity 2022.3）。</p>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch5-samples.html"><span class="pg-dir">← 上一节</span><span class="pg-title">5.2 官方示例源码剖析</span></a>
+      <a class="next" href="index.html"><span class="pg-dir">回到首页 →</span><span class="pg-title">学习地图与部署信息</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

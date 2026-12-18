@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.2 官方示例源码剖析 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="逐一剖析 Unity Transport 2.7.5 的四个官方示例：SimpleClientServer、JobifiedClientServer、Ping 与 CrossPlay，对照源码解释每帧循环、Job 调度链、RTT 测量与 MultiNetworkDriver 的 UDP/WebSocket 双栈服务器。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch5-samples">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch5-interfaces.html">5.1 扩展接口与自定义 Stage</a><span class="sep">/</span><span class="current">5.2 官方示例源码剖析</span></nav>
+      <div class="page-kicker">第 5 章 · 扩展与实战</div>
+      <h1>官方示例源码剖析：四个 Samples 分别演示了什么</h1>
+      <p class="lead">读懂源码之后，最省力的上手方式是看官方示例怎样把 API 拼成可运行的程序。v2.7.5 的 <code>package.json</code> 声明了四个 Samples：<strong>Simple Client and Server</strong>、<strong>Jobified Client and Server</strong>、<strong>Ping Sample</strong>、<strong>Cross-play Example</strong>。它们都不是“框架”，而是四个递进的最小范式：主线程轮询、Job 化调度、带 RTT 测量与连接管理的 Job 链、以及用 <code>MultiNetworkDriver</code> 同时接受 UDP 与 WebSocket 的双栈服务器。本节逐个拆解其 <code>Update</code> 循环与关键代码，并标出示例中为了保持简短而没有做的健壮性处理。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">5.2 / 5.2 内容页</span>
+        <span class="meta-pill">SimpleClientServer</span>
+        <span class="meta-pill">JobifiedClientServer</span>
+        <span class="meta-pill">Ping</span>
+        <span class="meta-pill">CrossPlay</span>
+        <span class="meta-pill mono">~18 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>四个示例共享同一条主循环骨架——<code>NetworkDriver.Create</code> → <code>Bind/Listen</code> 或 <code>Connect</code> → 每帧 <code>ScheduleUpdate</code> 并 <code>Complete</code>（或安排依赖 Job）→ <code>Accept</code>/<code>PopEvent</code> 消费 <code>Connect / Data / Disconnect</code> 事件 → 用 <code>BeginSend / Write / EndSend</code> 写回 → <code>Dispose</code> 前先 <code>Complete</code> 所有 Job。差异在于：<strong>Simple</strong> 在主线程 <code>Update</code> 里直接做；<strong>Jobified</strong> 把清理/Accept 与按连接并行的事件处理拆成 <code>IJob</code> 与 <code>IJobParallelForDefer</code>，用 <code>ToConcurrent()</code> 让多个 worker 并发访问驱动；<strong>Ping</strong> 在 payload 里写 <code>float</code> 时间戳并原样回显，在客户端用 <code>(CurrentTime - timestamp) * 1000</code> 算 RTT，同时演示 <code>NativeReference&lt;T&gt;</code> 跨 Job 保存状态；<strong>CrossPlay</strong> 显式创建 <code>UDPNetworkInterface</code> 与 <code>WebSocketNetworkInterface</code> 两个驱动，再交给 <code>MultiNetworkDriver</code> 统一更新与收发。四个示例都省略了大量错误检查与断线重连细节，直接照搬到生产前请对照本页末尾的“示例没做的事”。</p>
+      </div>
+
+      <h2 id="map">四个示例一览：各自对应哪条路径</h2>
+      <p><code>package.json</code> 的 <code>samples</code> 字段给出了官方定位（<span class="src-ref">package.json L27-48</span>）：Simple 是最简单的客户端/服务器；Jobified 是“用 Job 的简单客户端/服务器”；Ping 用于计算往返时延；CrossPlay 演示“用 MultiNetworkDriver 同时接受 UDP 与 WebSocket 连接”。把它们和前面章节对应起来：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>示例</th><th>核心 API 模式</th><th>驱动与接口</th><th>对应章节</th></tr></thead>
+          <tbody>
+            <tr><td><strong>SimpleClientServer</strong></td><td>主线程 <code>ScheduleUpdate().Complete()</code>；服务器维护 <code>NativeList&lt;NetworkConnection&gt;</code>；逐连接 <code>PopEventForConnection</code>；收到 uint 加 2 写回。</td><td><code>NetworkDriver.Create()</code> 默认 UDP（非 WebGL 运行时）。</td><td>2.1、4.1</td></tr>
+            <tr><td><strong>JobifiedClientServer</strong></td><td><code>ScheduleUpdate()</code> → <code>IJob</code>（清理 + Accept）→ <code>IJobParallelForDefer</code>（每连接并行处理事件）；客户端事件处理放进 <code>IJob</code>；发送用 <code>Driver.ToConcurrent()</code>。</td><td>同样是默认驱动，只是所有 <code>Update</code> 工作排进 Job 链，下一帧开头统一 <code>Complete()</code>。</td><td>4.1、5.1</td></tr>
+            <tr><td><strong>Ping</strong></td><td>客户端每秒发一次 <code>float</code> 时间戳，服务器原样写回；客户端用同一时钟算毫秒 RTT；<code>NativeReference&lt;NetworkConnection&gt;</code> / <code>NativeReference&lt;int&gt;</code> 在 Job 间传值；连接断开后下一帧自动重连。</td><td>客户端 Job 保持 <code>ScheduleUpdate</code> → <code>PingUpdateJob</code> 链，必要时在前面插入 <code>PingSendJob</code>；服务器用 <code>IJobParallelForDefer</code> 并发回包。</td><td>4.1、5.1</td></tr>
+            <tr><td><strong>CrossPlay</strong></td><td>两个 <code>NetworkDriver</code> 分别用 <code>new UDPNetworkInterface()</code> 与 <code>new WebSocketNetworkInterface()</code> 绑定 7777；交给 <code>MultiNetworkDriver.Create()</code> + <code>AddDriver</code>；客户端分 UDP 与 WebSocket 两个场景。</td><td>显式接口；UDP/TCP 端口空间独立，可共用 7777。</td><td>4.3、5.1</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="diagram">
+        <div class="flow">
+          <div class="flow-node"><div class="fn-k">Create</div><div class="fn-t">创建驱动</div><div class="fn-d"><code>NetworkDriver.Create()</code> 或传入具体 <code>INetworkInterface</code>；服务器随后 <code>Bind</code> + <code>Listen</code>，客户端 <code>Connect</code>。</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">Update</div><div class="fn-t">每帧驱动更新</div><div class="fn-d"><code>ScheduleUpdate().Complete()</code>，或把 <code>ScheduleUpdate()</code> 作为 Job 链的前置依赖；下一帧先 <code>Complete()</code>。</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">Events</div><div class="fn-t">接受与消费事件</div><div class="fn-d">服务器先 <code>Accept()</code> 收集连接，再对每条连接 <code>PopEventForConnection</code>；客户端对单连接 <code>PopEvent</code>。</div></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-node"><div class="fn-k">Send</div><div class="fn-t">写回响应</div><div class="fn-d"><code>BeginSend</code> 拿到 <code>DataStreamWriter</code>，写入数据，<code>EndSend</code> 入队；真正发送在后续 <code>ScheduleUpdate</code> 的发送阶段。</div></div>
+        </div>
+        <div class="diagram-caption">图 5-1　四个示例共享的最小循环结构（<span class="src-ref">Samples~/SimpleClientServer、JobifiedClientServer、Ping、CrossPlay</span>）。</div>
+      </div>
+
+      <h2 id="simple">SimpleClientServer：最小可运行的主线程循环</h2>
+      <p>这是最接近“教科书”的版本：客户端与服务器各一个 <code>MonoBehaviour</code>，<code>Update</code> 里直接阻塞等待驱动更新完成，然后处理事件。先看客户端完整逻辑（<span class="src-ref">Samples~/SimpleClientServer/Scripts/ClientBehaviour.cs L11-60</span>）：</p>
+      <pre data-title="Samples~/SimpleClientServer/Scripts/ClientBehaviour.cs L11-60（客户端关键代码）"><code class="language-csharp">void Start()
+{
+    m_Driver = NetworkDriver.Create();
+
+    var endpoint = NetworkEndpoint.LoopbackIpv4.WithPort(7777);
+    m_Connection = m_Driver.Connect(endpoint);
+}
+
+void OnDestroy()
+{
+    m_Driver.Dispose();
+}
+
+void Update()
+{
+    m_Driver.ScheduleUpdate().Complete();
+
+    if (!m_Connection.IsCreated)
+    {
+        return;
+    }
+
+    Unity.Collections.DataStreamReader stream;
+    NetworkEvent.Type cmd;
+    while ((cmd = m_Connection.PopEvent(m_Driver, out stream)) != NetworkEvent.Type.Empty)
+    {
+        if (cmd == NetworkEvent.Type.Connect)
+        {
+            Debug.Log("We are now connected to the server.");
+
+            uint value = 1;
+            m_Driver.BeginSend(m_Connection, out var writer);
+            writer.WriteUInt(value);
+            m_Driver.EndSend(writer);
+        }
+        else if (cmd == NetworkEvent.Type.Data)
+        {
+            uint value = stream.ReadUInt();
+            Debug.Log($"Got the value {value} back from the server.");
+
+            m_Connection.Disconnect(m_Driver);
+            m_Connection = default;
+        }
+        else if (cmd == NetworkEvent.Type.Disconnect)
+        {
+            Debug.Log("Client got disconnected from server.");
+            m_Connection = default;
+        }
+    }
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">1</span>
+          <h3>事件驱动的发送时机</h3>
+          <p>客户端不是在 <code>Start</code> 后立刻写数据，而是等收到 <code>NetworkEvent.Type.Connect</code> 事件后才 <code>BeginSend</code>。这说明 <code>Connect</code> 只是发起握手，连接要经过若干次 <code>ScheduleUpdate</code> 才进入 <code>Connected</code> 状态，届时事件队列里才会出现 <code>Connect</code>（<span class="src-ref">L37-45</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">2</span>
+          <h3>用 <code>default</code> 标记连接失效</h3>
+          <p>收到 <code>Data</code> 后客户端主动 <code>Disconnect</code> 并把 <code>m_Connection = default</code>；收到 <code>Disconnect</code> 事件同样置空。之后 <code>!m_Connection.IsCreated</code> 直接 <code>return</code>，不再对已断开的句柄调用 <code>PopEvent</code>（<span class="src-ref">L28-31、L51-58</span>）。</p>
+        </div>
+      </div>
+      <p>服务器端多了一件事：管理动态数量的连接。它在 <code>Start</code> 里创建 <code>NativeList&lt;NetworkConnection&gt;(16, Allocator.Persistent)</code>，绑定 <code>AnyIpv4:7777</code> 并调用 <code>Listen</code>（失败时 <code>Debug.LogError("Failed to bind to port 7777.")</code>，<span class="src-ref">ServerBehaviour.cs L12-24</span>）；每帧 <code>Update</code> 的顺序固定为“清理失效连接 → Accept 新连接 → 逐连接消费事件”（<span class="src-ref">L35-82</span>）：</p>
+      <pre data-title="Samples~/SimpleClientServer/Scripts/ServerBehaviour.cs L35-82（服务器 Update）"><code class="language-csharp">void Update()
+{
+    m_Driver.ScheduleUpdate().Complete();
+
+    // Clean up connections.
+    for (int i = 0; i &lt; m_Connections.Length; i++)
+    {
+        if (!m_Connections[i].IsCreated)
+        {
+            m_Connections.RemoveAtSwapBack(i);
+            i--;
+        }
+    }
+
+    // Accept new connections.
+    NetworkConnection c;
+    while ((c = m_Driver.Accept()) != default)
+    {
+        m_Connections.Add(c);
+        Debug.Log("Accepted a connection.");
+    }
+
+    for (int i = 0; i &lt; m_Connections.Length; i++)
+    {
+        DataStreamReader stream;
+        NetworkEvent.Type cmd;
+        while ((cmd = m_Driver.PopEventForConnection(m_Connections[i], out stream)) != NetworkEvent.Type.Empty)
+        {
+            if (cmd == NetworkEvent.Type.Data)
+            {
+                uint number = stream.ReadUInt();
+
+                Debug.Log($"Got {number} from a client, adding 2 to it.");
+                number += 2;
+
+                m_Driver.BeginSend(NetworkPipeline.Null, m_Connections[i], out var writer);
+                writer.WriteUInt(number);
+                m_Driver.EndSend(writer);
+            }
+            else if (cmd == NetworkEvent.Type.Disconnect)
+            {
+                Debug.Log("Client disconnected from the server.");
+                m_Connections[i] = default;
+                break;
+            }
+        }
+    }
+}</code></pre>
+      <div class="callout reasoning">
+        <p><strong>为什么先“清理”再“Accept”？</strong>服务器用一个 <code>NativeList</code> 保存每条连接的句柄；连接断开后，句柄的 <code>IsCreated</code> 变为 <code>false</code>，但元素仍留在列表里。示例用 <code>RemoveAtSwapBack(i)</code> 把末尾元素换到当前位置，再 <code>i--</code> 重新检查换过来的元素，时间 O(1)/次且不会漏删。<code>Disconnect</code> 分支里只把 <code>m_Connections[i] = default</code> 并 <code>break</code>（跳出当前连接的事件循环），真正的移除推迟到下一帧的清理循环——因为此时正在用下标 <code>i</code> 遍历 <code>m_Connections</code>，若当场 <code>RemoveAtSwapBack</code> 会打乱遍历顺序（<span class="src-ref">L39-47、L74-79</span>）。</p>
+      </div>
+      <div class="callout tip">
+        <p><strong>注意与客户端 API 的差别：</strong>客户端用 <code>m_Connection.PopEvent(m_Driver, out stream)</code>；服务器用 <code>m_Driver.PopEventForConnection(m_Connections[i], out stream)</code>，新连接用 <code>m_Driver.Accept()</code> 循环取出。<code>BeginSend</code> 还有带 <code>NetworkPipeline.Null</code> 的重载（服务器 L70 使用的就是它），表示走默认无处理管线；客户端 L42 使用的是不带 pipeline 参数的重载。</p>
+      </div>
+
+      <h2 id="jobified">JobifiedClientServer：把每帧工作排成 Job 链</h2>
+      <p>Jobified 版本把 <code>Update</code> 中“等待上一帧任务完成 → 调度本帧驱动更新 → 调度业务 Job”显式地写成 Job 依赖链。先看服务器（<span class="src-ref">Samples~/JobifiedClientServer/Scripts/JobifiedServerBehaviour.cs L39-58</span>）：</p>
+      <pre data-title="Samples~/JobifiedClientServer/Scripts/JobifiedServerBehaviour.cs L39-58、L87-116（调度链与并行事件 Job）"><code class="language-csharp">void Update()
+{
+    m_ServerJobHandle.Complete();
+
+    var connectionJob = new ServerUpdateConnectionsJob
+    {
+        Driver = m_Driver,
+        Connections = m_Connections
+    };
+
+    var serverUpdateJob = new ServerUpdateJob
+    {
+        Driver = m_Driver.ToConcurrent(),
+        Connections = m_Connections.AsDeferredJobArray()
+    };
+
+    m_ServerJobHandle = m_Driver.ScheduleUpdate();
+    m_ServerJobHandle = connectionJob.Schedule(m_ServerJobHandle);
+    m_ServerJobHandle = serverUpdateJob.Schedule(m_Connections, 1, m_ServerJobHandle);
+}
+
+struct ServerUpdateConnectionsJob : IJob
+{
+    public NetworkDriver Driver;
+    public NativeList&lt;NetworkConnection&gt; Connections;
+
+    public void Execute()
+    {
+        // Clean up connections.
+        for (int i = 0; i &lt; Connections.Length; i++)
+        {
+            if (!Connections[i].IsCreated)
+            {
+                Connections.RemoveAtSwapBack(i);
+                i--;
+            }
+        }
+
+        // Accept new connections.
+        NetworkConnection c;
+        while ((c = Driver.Accept()) != default)
+        {
+            Connections.Add(c);
+            Debug.Log("Accepted a connection.");
+        }
+    }
+}
+
+struct ServerUpdateJob : IJobParallelForDefer
+{
+    public NetworkDriver.Concurrent Driver;
+    public NativeArray&lt;NetworkConnection&gt; Connections;
+
+    public void Execute(int i)
+    {
+        DataStreamReader stream;
+        NetworkEvent.Type cmd;
+        while ((cmd = Driver.PopEventForConnection(Connections[i], out stream)) != NetworkEvent.Type.Empty)
+        {
+            if (cmd == NetworkEvent.Type.Data)
+            {
+                uint number = stream.ReadUInt();
+                Debug.Log($"Got {number} from a client, adding 2 to it.");
+                number += 2;
+                Driver.BeginSend(Connections[i], out var writer);
+                writer.WriteUInt(number);
+                Driver.EndSend(writer);
+            }
+            else if (cmd == NetworkEvent.Type.Disconnect)
+            {
+                Debug.Log("Client disconnected from the server.");
+                Connections[i] = default;
+            }
+        }
+    }
+}</code></pre>
+      <div class="callout tip">
+        <p><strong>Jobified 示例没有标注 Burst：</strong>这个示例里的 <code>ServerUpdateJob</code>、<code>ClientUpdateJob</code> 以及服务器清理 Job 都没有 <code>[BurstCompile]</code>，且直接在 Job 中调用 <code>Debug.Log</code> 字符串插值；它重点演示的是 Job 依赖链与并发 API。若要 Burst 化，应像 5.1 节的 stage 或 <code>Ping</code> 示例中的 Job 那样给结构体加 <code>[BurstCompile]</code>，并避免在 Burst 代码里使用托管字符串插值。</p>
+      </div>
+      <p>客户端侧更简单：<code>Update</code> 先 <code>Complete</code> 上一帧链，再调度一个 <code>ClientUpdateJob</code>，它的 <code>Execute</code> 与 Simple 版客户端的主线程循环几乎逐行对应，只是换成在 Job 里通过 <code>Connection[0].PopEvent(Driver, out stream)</code> 读取事件并发送（<span class="src-ref">JobifiedClientBehaviour.cs L31-84</span>）。<strong>真正的关键差异只有两处：</strong></p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">N</span>
+          <h3>Native 容器传递状态</h3>
+          <p>连接句柄从字段 <code>NetworkConnection</code> 换成 <code>NativeArray&lt;NetworkConnection&gt;(1, Allocator.Persistent)</code>，Job 只能通过 Native 容器读写数据（<span class="src-ref">JobifiedClientBehaviour.cs L11、L18</span>）；服务器的连接列表是 <code>NativeList&lt;NetworkConnection&gt;</code>，传给并行 Job 时用 <code>AsDeferredJobArray()</code>，配合 <code>Schedule(..., 1, dep)</code> 让每个并行迭代在真正运行时读取列表长度（<span class="src-ref">L52、L57</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">C</span>
+          <h3><code>ToConcurrent()</code> 与安全限制</h3>
+          <p>需要从多个 worker 并发调用 <code>BeginSend</code>/<code>PopEventForConnection</code> 时，必须持有 <code>NetworkDriver.Concurrent</code>（<code>m_Driver.ToConcurrent()</code>）；而 <code>Accept</code> 和清理连接列表放在单独的 <code>IJob</code> 里，天然排在并行 Job 之前。普通 <code>NetworkDriver</code> 若在并行 Job 里并发访问会触发安全错误（<code>NetworkDriverParallelForErr</code>，见附录错误码）。</p>
+        </div>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>依赖链是怎么串起来的？</strong><code>m_Driver.ScheduleUpdate()</code> 返回驱动内部收发 Job 链的 <code>JobHandle</code>；<code>connectionJob.Schedule(m_ServerJobHandle)</code> 依赖它，所以只有等驱动本帧把接收事件写入队列后，清理与 <code>Accept</code> 才执行；<code>serverUpdateJob.Schedule(m_Connections, 1, m_ServerJobHandle)</code> 又依赖连接 Job，因此每条连接的事件消费一定发生在新连接入表之后。所有链在下一帧 <code>Update</code> 开头 <code>m_ServerJobHandle.Complete()</code> 同步，<code>OnDestroy</code> 里也先 <code>Complete()</code> 再 <code>Dispose()</code> 驱动与容器（<span class="src-ref">L29-37、L41</span>）。</p>
+      </div>
+
+      <h2 id="ping">Ping：用 <code>float</code> 时间戳测 RTT，及两种 Job 的分工</h2>
+      <p>Ping 示例演示了“消息往返 + 客户端周期性发送 + 服务端原样回显”的典型结构，同时把 RTT 计算放进 Job。客户端 <code>Update</code> 的调度逻辑在 <span class="src-ref">Samples~/Ping/Scripts/PingClientBehaviour.cs L119-175</span>：</p>
+      <pre data-title="Samples~/Ping/Scripts/PingClientBehaviour.cs L89-116、L119-164（PingUpdateJob 与 Update 调度链）"><code class="language-csharp">private struct PingUpdateJob : IJob
+{
+    public NetworkDriver Driver;
+    public NativeReference&lt;NetworkConnection&gt; Connection;
+    public NativeReference&lt;int&gt; PingLastRTT;
+    public float CurrentTime;
+
+    public void Execute()
+    {
+        NetworkEvent.Type eventType;
+        while ((eventType = Connection.Value.PopEvent(Driver, out var reader)) != NetworkEvent.Type.Empty)
+        {
+            switch (eventType)
+            {
+                case NetworkEvent.Type.Connect:
+                    Debug.Log("Connected to server.");
+                    break;
+
+                case NetworkEvent.Type.Disconnect:
+                    Debug.Log("Got disconnected from server.");
+                    // 置为 default 后，下一帧 Update 会重新 Connect
+                    Connection.Value = default;
+                    break;
+
+                case NetworkEvent.Type.Data:
+                    PingLastRTT.Value = (int)((CurrentTime - reader.ReadFloat()) * 1000);
+                    break;
+            }
+        }
+    }
+}
+
+private void Update()
+{
+    // 1) 先完成上一帧调度的 Job 链
+    m_ClientJobHandle.Complete();
+
+    if (PingClientUI.IsPingRunning)
+    {
+        var currentTime = Time.realtimeSinceStartup;
+        PingClientUI.UpdateStatistics(m_PingCount, m_PingLastRTT.Value);
+
+        // 2) 没有连接就发起连接
+        if (!m_ClientConnection.Value.IsCreated)
+            m_ClientConnection.Value = m_ClientDriver.Connect(PingClientUI.ServerEndpoint);
+
+        var updateJob = new PingUpdateJob
+        {
+            Driver = m_ClientDriver,
+            Connection = m_ClientConnection,
+            PingLastRTT = m_PingLastRTT,
+            CurrentTime = currentTime
+        };
+
+        // 3) 已连接且距上次发送满 1 秒：先调度 PingSendJob
+        var state = m_ClientDriver.GetConnectionState(m_ClientConnection.Value);
+        if (state == NetworkConnection.State.Connected &amp;&amp; currentTime - m_LastSendTime &gt;= k_PingFrequency)
+        {
+            m_LastSendTime = currentTime;
+            m_PingCount++;
+
+            m_ClientJobHandle = new PingSendJob
+            {
+                Driver = m_ClientDriver.ToConcurrent(),
+                Connection = m_ClientConnection.Value,
+                CurrentTime = currentTime
+            }.Schedule();
+        }
+
+        // 4) 把驱动更新和事件处理依次接到链尾
+        m_ClientJobHandle = m_ClientDriver.ScheduleUpdate(m_ClientJobHandle);
+        m_ClientJobHandle = updateJob.Schedule(m_ClientJobHandle);
+    }
+    else if (m_ClientConnection.Value.IsCreated)
+    {
+        m_ClientDriver.Disconnect(m_ClientConnection.Value);
+        m_ClientConnection.Value = default;
+    }
+}</code></pre>
+      <p>发送 Job 只做一件事：通过 <code>NetworkDriver.Concurrent</code> 调用 <code>BeginSend</code>，把当前时间写成 <code>float</code>，再 <code>EndSend</code>（<span class="src-ref">L50-77</span>）。服务器端收到同样的 <code>float</code> 后原样 <code>WriteFloat</code> 写回（<span class="src-ref">PingServerBehaviour.cs L81-126</span>）：</p>
+      <pre data-title="Samples~/Ping/Scripts/PingServerBehaviour.cs L81-106、L128-149（并行事件 Job 与调度）"><code class="language-csharp">private struct ConnectionsEventsJobs : IJobParallelForDefer
+{
+    public NetworkDriver.Concurrent Driver;
+    public NativeArray&lt;NetworkConnection&gt; Connections;
+
+    public void Execute(int i)
+    {
+        var connection = Connections[i];
+
+        NetworkEvent.Type eventType;
+        while ((eventType = Driver.PopEventForConnection(connection, out var reader)) != NetworkEvent.Type.Empty)
+        {
+            if (eventType == NetworkEvent.Type.Data)
+            {
+                SendPingAnswer(connection, reader.ReadFloat());   // 原样写回 float 时间戳
+            }
+            else if (eventType == NetworkEvent.Type.Disconnect)
+            {
+                // ConnectionsUpdateJob 会在下一帧清理它
+                Connections[i] = default;
+            }
+        }
+    }
+}
+
+private void Update()
+{
+    m_ServerJobHandle.Complete();
+
+    var updateJob = new ConnectionsUpdateJob
+    {
+        Driver = m_ServerDriver,
+        Connections = m_ServerConnections
+    };
+    var eventsJobs = new ConnectionsEventsJobs
+    {
+        Driver = m_ServerDriver.ToConcurrent(),
+        Connections = m_ServerConnections.AsDeferredJobArray()
+    };
+
+    m_ServerJobHandle = m_ServerDriver.ScheduleUpdate();
+    m_ServerJobHandle = updateJob.Schedule(m_ServerJobHandle);
+    m_ServerJobHandle = eventsJobs.Schedule(m_ServerConnections, 1, m_ServerJobHandle);
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">T</span>
+          <h3>RTT 计算公式与时钟选择</h3>
+          <p>客户端用 <code>Time.realtimeSinceStartup</code>（不受 <code>Time.timeScale</code> 影响的单调推进时间，单位秒）作为发送时间戳写入；收到回显时用本帧的 <code>CurrentTime</code> 相减再乘 1000 转为毫秒，取整存入 <code>NativeReference&lt;int&gt;</code>（<span class="src-ref">L112、L126</span>）。两端不需要同步时钟，因为时间戳只是被原样带回，计算只在发送方做。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">R</span>
+          <h3>为什么连接状态要放 <code>NativeReference</code></h3>
+          <p>Job 是值类型结构体，无法直接修改 <code>MonoBehaviour</code> 的字段；把 <code>NetworkConnection</code> 与 RTT 放进 <code>NativeReference&lt;T&gt;</code> 后，Job 和主线程共享同一块非托管内存，<code>PingUpdateJob</code> 在 <code>Disconnect</code> 时写入 <code>default</code>，下一帧 <code>Update</code> 读取 <code>!m_ClientConnection.Value.IsCreated</code> 就会重新连接（<span class="src-ref">L20-36、L132-135</span>）。</p>
+        </div>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>Ping 的 Job 链顺序值得注意：</strong><code>PingSendJob.Schedule()</code> 不依赖驱动更新（可以在驱动本帧发送阶段之前就把 ping 写入发送队列），随后 <code>m_ClientDriver.ScheduleUpdate(m_ClientJobHandle)</code> 依赖发送 Job，把本帧的 ping 真正刷出去；最后 <code>PingUpdateJob.Schedule(m_ClientJobHandle)</code> 依赖驱动更新，消费本次收到的回显并更新 RTT。若某帧不满足发送条件，则 <code>m_ClientJobHandle</code> 直接接驱动更新，再接触更新 Job，链结构保持一致（<span class="src-ref">L145-163</span>）。这种“发送 Job 在前、驱动更新居中、收事件 Job 在后”的形态，正是 4.1 节 <code>ScheduleUpdate</code> 收发阶段在外部作业编排中的映射。</p>
+      </div>
+
+      <h2 id="crossplay">CrossPlay：<code>MultiNetworkDriver</code> 同时接 UDP 与 WebSocket</h2>
+      <p>CrossPlay 示例回答了 4.3 与 5.1 节提到的问题：怎样在同一进程里既监听 UDP 7777 又监听 WebSocket/TCP 7777。服务器在 <code>Start</code> 中分别创建两个驱动、分别绑定与监听，再添加进 <code>MultiNetworkDriver</code>（<span class="src-ref">Samples~/CrossPlay/Scripts/CrossPlayServerBehaviour.cs L12-38</span>）：</p>
+      <pre data-title="Samples~/CrossPlay/Scripts/CrossPlayServerBehaviour.cs L12-38（双栈服务器创建）"><code class="language-csharp">void Start()
+{
+    var endpoint = NetworkEndpoint.AnyIpv4.WithPort(7777);
+
+    var udpDriver = NetworkDriver.Create(new UDPNetworkInterface());
+    if (udpDriver.Bind(endpoint) != 0 || udpDriver.Listen() != 0)
+    {
+        Debug.LogError("Failed to bind or listen to UDP port 7777.");
+        udpDriver.Dispose();
+        return;
+    }
+
+    var wsDriver = NetworkDriver.Create(new WebSocketNetworkInterface());
+    if (wsDriver.Bind(endpoint) != 0 || wsDriver.Listen() != 0)
+    {
+        Debug.LogError("Failed to bind or listen to TCP port 7777.");
+        udpDriver.Dispose();
+        wsDriver.Dispose();
+        return;
+    }
+
+    m_Driver = MultiNetworkDriver.Create();
+    m_Driver.AddDriver(udpDriver);
+    m_Driver.AddDriver(wsDriver);
+
+    m_Connections = new NativeList&lt;NetworkConnection&gt;(16, Allocator.Persistent);
+}</code></pre>
+      <p>之后 <code>Update</code> 的写法与 Simple 服务器几乎一模一样，只是把 <code>NetworkDriver</code> 换成 <code>MultiNetworkDriver</code>：每帧 <code>m_Driver.ScheduleUpdate().Complete()</code>，清理失效连接、<code>Accept()</code>、对每条连接 <code>PopEventForConnection</code>，<code>Data</code> 里的 uint 加 2 后通过 <code>BeginSend(NetworkPipeline.Null, ...)</code> 写回（<span class="src-ref">L49-96</span>）。客户端则拆成两个独立脚本：</p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">U</span>
+          <h3><code>UDPClientBehaviour</code></h3>
+          <p><code>m_Driver = NetworkDriver.Create(new UDPNetworkInterface())</code>，连接 <code>LoopbackIpv4:7777</code>，<code>Connect</code> 后发送 <code>uint value = 1</code>，日志前缀 <code>[UDP]</code>，收到返回值后断开（<span class="src-ref">UDPClientBehaviour.cs L11-60</span>）。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">W</span>
+          <h3><code>WebSocketClientBehaviour</code></h3>
+          <p><code>m_Driver = NetworkDriver.Create(new WebSocketNetworkInterface())</code>，同样连接 <code>LoopbackIpv4:7777</code>，发送 <code>uint value = 2</code>，日志前缀 <code>[WebSocket]</code>；服务器统一加 2，因此第一条日志最终得到 3，第二条得到 4（<span class="src-ref">WebSocketClientBehaviour.cs L11-60</span>）。</p>
+        </div>
+      </div>
+      <div class="callout warn">
+        <p><strong>为什么 UDP 和 TCP 可以都绑 7777？</strong>UDP 端口与 TCP 端口是两个独立的端口空间，UDP socket 绑定 7777 不妨碍 TCP/WebSocket 监听 7777。另需注意：<code>WebSocketNetworkInterface</code> 依赖 TCP，WebGL 等没有原生 UDP 的运行时正是通过它接入；而 <code>UDPNetworkInterface</code> 在 WebGL 运行时不可用（见 4.3 节 <code>#if !UNITY_WEBGL || UNITY_EDITOR</code>）。示例中服务器端两处 <code>Bind</code> 传的是同一个 <code>AnyIpv4:7777</code> 端点，但底层分别落到 UDP 与 TCP。</p>
+      </div>
+
+      <h2 id="gaps">示例没做的事：从 Samples 到生产代码的检查清单</h2>
+      <p>官方示例刻意保持极简，便于逐行阅读；直接拿去当网络层会有一些缺口。对照源码，至少要注意以下几点：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>示例中的写法</th><th>潜在问题</th><th>生产代码应补上</th></tr></thead>
+          <tbody>
+            <tr><td><code>m_Connection.PopEvent(m_Driver, out stream)</code> 后直接 <code>stream.ReadUInt()</code> 或 <code>reader.ReadFloat()</code>，不检查可读长度。</td><td>恶意或版本不一致的对端发送过短 payload 时，<code>ReadUInt</code> 会越界或抛异常。</td><td>读取前先检查 <code>reader.Length</code> / <code>reader.Remaining</code> 是否足够；为协议消息加长度与类型字段，并校验。</td></tr>
+            <tr><td><code>BeginSend</code> / <code>EndSend</code> 的返回值在 Simple/Jobified/CrossPlay 服务器里被忽略，仅客户端/服务器返回 <code>&lt; 0</code> 时偶尔打印。</td><td>发送队列满（<code>NetworkSendQueueFull = -5</code>）、包超过容量等情况被静默吞掉或只打日志，业务不知道发送失败。</td><td>统一处理负返回码并决定重试、丢弃还是断开连接；为发送队列留出背压策略。</td></tr>
+            <tr><td>Simple / CrossPlay 在主线程每帧 <code>ScheduleUpdate().Complete()</code>。</td><td>阻塞主线程等待所有收发 Job 完成；连接多或网络抖动时帧率抖动明显。</td><td>参考 Ping/Jobified 把更新串进 Job 链，或至少把 <code>Complete</code> 推迟到下一个需要结果的时刻。</td></tr>
+            <tr><td>服务器不检查 <code>ScheduleUpdate</code> 之后 <code>m_Driver.ReceiveErrorCode</code>；<code>Bind</code> 失败后 Simple 服务器只 <code>return</code> 不 <code>Dispose</code> 已创建的驱动。</td><td>接收队列溢出（<code>NetworkReceiveQueueFull = -10</code>）或 socket 错误（<code>-11</code>）无法被应用感知；编辑器里可能触发泄漏警告。</td><td>每帧检查 <code>ReceiveErrorCode</code> 与连接事件；在 <code>Start</code> 失败路径释放驱动，或用 <code>using</code>/统一清理方法。</td></tr>
+            <tr><td>客户端只连一次；Simple 服务器从不主动断连，也没有心跳/超时参数。</td><td>NAT 超时、对端崩溃等情况不能及时清理僵尸连接。</td><td>通过 <code>NetworkConfigParameters</code> 配置心跳超时与断连参数（3.3 节），并在 <code>Disconnect</code> 事件中读取断连原因（附录 <code>DisconnectReason</code>）。</td></tr>
+            <tr><td>示例不展示 <code>NetworkSettings</code>/pipeline 配置。</td><td>无法启用可靠有序 pipeline、模拟器或自定义 stage。</td><td>按 5.1 节在 <code>Create</code> 前构造 <code>NetworkSettings</code>，并按“Create → RegisterPipelineStage → CreatePipeline → Bind/Connect”的顺序使用。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <p><strong>怎么运行这些示例：</strong>在 Unity Package Manager 里打开 Unity Transport 包页面，展开 Samples 点击 Import 把四个示例导入工程；Simple/Jobified 需要分别把 Client 与 Server 的 <code>MonoBehaviour</code> 挂到场景对象或按示例说明启动两个进程；Ping 依赖 <code>PingClientUIBehaviour</code> 提供服务器端点与运行开关；CrossPlay 的客户端脚本分别对应 UDP 与 WebSocket 两种连接方式。所有示例默认连接本机回环地址（<code>LoopbackIpv4</code>）与 7777 端口，先在编辑器里跑通，再把地址换成实际服务器 IP/域名（域名解析相关行为与断连原因见附录）。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>5.2 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>在 <code>JobifiedServerBehaviour</code> 中，为什么把 <code>ServerUpdateJob</code> 写成 <code>IJobParallelForDefer</code>，并用 <code>m_Driver.ToConcurrent()</code> 获得驱动句柄？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>为了在清理并 <code>Accept</code> 完连接后，按容器实际长度并行处理每条连接的事件；<code>ToConcurrent()</code> 提供可在并行 Job 中安全并发调用的驱动视图</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>因为 <code>IJobParallelForDefer</code> 是使用 <code>NetworkDriver</code> 的唯一合法接口</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>因为 <code>ScheduleUpdate()</code> 只能依赖并行 Job</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>为了绕过 <code>Complete()</code>，让驱动更新和事件处理永久异步</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">JobifiedServerBehaviour.cs L43-58、L87-116</span>：<code>connectionJob</code> 是普通 <code>IJob</code>，负责清理与 <code>Accept</code>；<code>serverUpdateJob</code> 用 <code>AsDeferredJobArray()</code> 与 <code>Schedule(m_Connections, 1, dep)</code> 在处理时读取 <code>m_Connections</code> 的当前长度。<code>Concurrent</code> 视图专门用于从并发 Job 调用。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>Ping 示例的 RTT 是怎样测出来的？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>客户端和服务器通过 <code>NetworkSettings</code> 同步系统时间，然后读取服务器返回的绝对时间戳</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>客户端把 <code>Time.realtimeSinceStartup</code> 写成 <code>float</code> 发给服务器，服务器原样写回；客户端收到后在 <code>PingUpdateJob</code> 里用当前时间减时间戳再乘 1000 得到毫秒</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>利用驱动内置的 <code>GetConnectionStatistics</code> 自动返回 RTT</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>统计每秒发送的 ping 数量并乘以固定包间隔</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">PingClientBehaviour.cs L68、L112、L126、L147-157；PingServerBehaviour.cs L98、L108-125</span>：服务器不解析时间含义，只把收到的 <code>float</code> 用 <code>WriteFloat</code> 写回；计算完全在客户端完成，因此两端时钟无需同步。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>关于 CrossPlay 示例，哪项描述符合源码？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>服务器只创建一个 <code>NetworkDriver</code>，再把 UDP 与 WebSocket 两个接口作为参数传给 <code>CreatePipeline</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>服务器分别用 <code>NetworkDriver.Create(new UDPNetworkInterface())</code> 与 <code>NetworkDriver.Create(new WebSocketNetworkInterface())</code> 创建并绑定两个驱动，再通过 <code>MultiNetworkDriver.Create()</code>、<code>AddDriver</code> 合并；之后用 <code>m_Driver.ScheduleUpdate().Complete()</code> 更新全部驱动</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>WebSocket 客户端发送的是字符串，UDP 客户端发送的是 <code>float</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>UDP 与 WebSocket 不能监听同一端口号，所以示例中 UDP 用 7777、WebSocket 用 7778</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">CrossPlayServerBehaviour.cs L12-37、L49-51；UDPClientBehaviour.cs L41-44；WebSocketClientBehaviour.cs L41-44</span>：两个驱动都绑定 <code>AnyIpv4:7777</code>（UDP 与 TCP 端口空间独立）；两个客户端发送的都是 <code>uint</code>（分别写 1 与 2），服务器都加 2 写回。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>把示例服务器里的连接清理写成 <code>RemoveAtSwapBack(i); i--;</code> 的作用是什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>把断开的连接移动到列表末尾并保留，以便之后重连复用同一个 <code>NetworkConnection</code></button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>以 O(1) 代价移除失效连接；<code>SwapBack</code> 会把末尾元素换到下标 <code>i</code>，所以 <code>i--</code> 让循环重新检查这个被换过来的元素，避免漏删</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>把 <code>IsCreated == false</code> 的连接句柄恢复为有效状态</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>清空 <code>NativeList</code> 的全部容量并触发 GC</button>
+          </div>
+          <div class="quiz-explain" hidden><span class="src-ref">SimpleClientServer/Scripts/ServerBehaviour.cs L39-47；PingServerBehaviour.cs L62-70</span>：失效连接先通过事件把对应元素设为 <code>default</code>，下一帧清理循环用 <code>RemoveAtSwapBack(i)</code> 移除并 <code>i--</code> 重新检查。<code>NetworkConnection</code> 是值类型句柄，断开后不能“恢复”，重连会得到新的连接对象。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch5-interfaces.html"><span class="pg-dir">← 上一节</span><span class="pg-title">5.1 扩展接口与自定义 Stage</span></a>
+      <a class="next" href="appendix.html"><span class="pg-dir">下一节 →</span><span class="pg-title">附录 · 源码地图 · 术语 · 错误码</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

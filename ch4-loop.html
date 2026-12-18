@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.1 ScheduleUpdate 生命周期 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="逐段拆解 NetworkDriver.ScheduleUpdate：UpdateLastUpdateTime 时间补偿、UpdateJob、ScheduleReceive 自底向上、TopLayer 分流 pipeline 包、ScheduleSend 先 Flush 再自顶向下，以及事件消费约束。附单帧推演实验。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch4-loop">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="ch3-params.html">3.3 NetworkSettings 与参数</a><span class="sep">/</span><span class="current">4.1 ScheduleUpdate 生命周期</span></nav>
+      <div class="page-kicker">第 4 章 · 运行原理</div>
+      <h1>ScheduleUpdate：一帧里先收后发、自底向上再自顶向下</h1>
+      <p class="lead">调用一次 <code>ScheduleUpdate()</code> 并没有立即执行所有事情：它先在主线程同步更新帧时间，再把“清事件 + 推进内部状态”“自底向上收包”“自顶向下发包”三组 Job 串成一条依赖链返回给你。只有 <code>Complete()</code> 或下一帧把它作为依赖之后，事件队列与发送队列才真正就绪。看懂这条链，就能解释绝大多数“为什么事件晚了一帧”“为什么包还没发出去”的问题。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">4.1 / 5.1 内容页</span>
+        <span class="meta-pill">ScheduleUpdate</span>
+        <span class="meta-pill">Job 依赖链</span>
+        <span class="meta-pill">收包</span>
+        <span class="meta-pill">发包</span>
+        <span class="meta-pill mono">~15 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong>已绑定的驱动里，<code>ScheduleUpdate</code> 按顺序串起四段：<strong>①</strong> 同步执行 <code>UpdateLastUpdateTime()</code>（帧时间与超时上限补偿）；<strong>②</strong> <code>UpdateJob</code>：先 <code>ClearEventQueue()</code>，再 <code>InternalUpdate()</code>（处理 pipeline 的 <code>Update</code>/<code>SendUpdate</code> 请求、必要时拒绝未 <code>Listen</code> 的新连接）；<strong>③</strong> <code>ScheduleReceive</code>：自底向上逐层调度，最终由 <code>TopLayer.CompleteReceiveJob</code> 读取每个包首字节 <code>pipelineId</code>，等于 0 直接写 Data 事件，大于 0 交给 <code>PipelineProcessor.Receive</code> 逆序跑 stage；<strong>④</strong> <code>ScheduleSend</code>：先 <code>FlushPackets</code> 把 <code>EndSend</code> 暂存的包移入 <code>SendQueue</code>，再自顶向下逐层处理，每层前设置该层的默认 <code>DataOffset</code>，最后由 <code>UDPNetworkInterface</code> 发上网络、<code>BottomLayer</code> 清空发送队列。未绑定（<code>!Bound</code>）时只返回 <code>UpdateJob</code>。</p>
+      </div>
+
+      <h2 id="demo-loop">动手实验：ScheduleUpdate 单帧推演</h2>
+      <p>连续点击“下一步”，依次查看一条已绑定驱动在典型帧里经过的 7 个节点，并留意每一步对应的源码行号。可以反复“重置”重放。</p>
+      <div class="demo" data-demo="loop-explorer"></div>
+      <p class="demo-note">推演顺序来自 <span class="src-ref">Runtime/NetworkDriver.cs L643-780、L714-735</span>、<span class="src-ref">Runtime/NetworkStack.cs L325-364</span> 与 <span class="src-ref">Runtime/Layers/TopLayer.cs L47-158</span>。为便于理解，实验假设驱动已 <code>Bind</code> 且使用默认 UDP 栈。</p>
+
+      <h2 id="schedule-update">一帧的入口：ScheduleUpdate 与三组 Job</h2>
+      <pre data-title="Runtime/NetworkDriver.cs L714-735（核心逻辑）"><code class="language-csharp">public JobHandle ScheduleUpdate(JobHandle dependency = default)
+{
+    UpdateLastUpdateTime();                          // ① 同步执行
+
+    var updateJob = new UpdateJob { driver = this };
+
+    // Clearing the event queue and receiving/sending data only makes sense if we're bound.
+    if (Bound)
+    {
+        var connections = m_NetworkStack.Connections;
+
+        var handle = updateJob.Schedule(dependency); // ② UpdateJob
+        handle = m_NetworkStack.ScheduleReceive(ref m_DriverReceiver, ref connections, ref m_EventQueue,
+            ref m_PipelineProcessor, ref m_ConnectionPayloads, LastUpdateTime, handle); // ③ 收包
+        handle = m_NetworkStack.ScheduleSend(ref m_DriverSender, LastUpdateTime, handle); // ④ 发包
+
+        return handle;
+    }
+    else
+    {
+        return updateJob.Schedule(dependency);
+    }
+}</code></pre>
+      <div class="diagram">
+        <div class="flow vertical">
+          <div class="flow-node"><div class="fn-k">① 主线程同步</div><div class="fn-t">UpdateLastUpdateTime()</div><div class="fn-d">还没调度任何 Job 就更新了 <code>LastUpdateTime</code> 与 <code>UpdateTimeAdjustment</code>，因此后面的依赖链看到的是同一帧时间。</div></div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-node"><div class="fn-k">② IJob · UpdateJob</div><div class="fn-t">ClearEventQueue() → InternalUpdate()</div><div class="fn-d">清理上一帧事件流与未消费事件；推进 pipeline 的 UpdateReceive / UpdateSend；未 Listen 时断开新连接。</div></div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-node"><div class="fn-k">③ 自底向上</div><div class="fn-t">ScheduleReceive：层 0 → 层 N-1</div><div class="fn-d">BottomLayer → NetworkInterfaceLayer&lt;UDP&gt; → AnalyticsLayer → SimpleConnectionLayer → TopLayer.CompleteReceiveJob。</div></div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-node"><div class="fn-k">④ 先 Flush 再自顶向下</div><div class="fn-t">ScheduleSend：FlushPackets → 层 N-1 → 层 0</div><div class="fn-d">每层先 <code>SetDefaultDataOffset(m_AccumulatedPacketPadding[i])</code>；最后 UDP 接口发请求，BottomLayer 清空 SendQueue。</div></div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-node"><div class="fn-k">完成</div><div class="fn-t">handle.Complete() → PopEvent / Accept</div><div class="fn-d">只有 Complete 之后，事件队列与 <code>Accept()</code> 结果才可供主线程读取（或者把 handle 作为下一帧依赖继续传递）。</div></div>
+        </div>
+        <div class="diagram-caption">图 4-1　已绑定驱动一次 ScheduleUpdate 的四段 Job 依赖链（<span class="src-ref">NetworkDriver.cs L714-735</span>）。</div>
+      </div>
+      <p>三个关键细节：</p>
+      <ul>
+        <li><strong>时间更新一定同步执行：</strong>即便你从不 <code>Complete()</code> 上一帧的 handle，<code>LastUpdateTime</code> 也已经被更新，且 <code>UpdateJob</code> 会依赖你上一帧传进来的 handle。不要并行无依赖地连续调用多次 <code>ScheduleUpdate</code>，否则多组 Job 会同时读写同一份队列与事件缓冲。</li>
+        <li><strong>未绑定时只有 UpdateJob：</strong>客户端在 <code>Connect()</code> 之前尚未绑定（<code>Bound == false</code>），<code>ScheduleUpdate</code> 只清事件和推进内部状态；<code>Connect()</code> 成功隐式绑定后，下一次 <code>ScheduleUpdate</code> 才会调度收发包（隐式绑定见 <span class="src-ref">NetworkDriver.cs L1046-1079</span>）。</li>
+        <li><strong>只想尽快发包时用 <code>ScheduleFlushSend</code>：</strong>它只执行 <code>ScheduleSend</code> 的路径（需要 <code>Bound</code>），不清理、不推进、不收包，适合在同一帧里多次刷出延迟敏感的数据（<span class="src-ref">NetworkDriver.cs L745-748</span>）。</li>
+      </ul>
+
+      <h2 id="time">UpdateLastUpdateTime：真实时钟与“单帧最多推进多少超时”</h2>
+      <pre data-title="Runtime/NetworkDriver.cs L686-704（逐行）"><code class="language-csharp">private void UpdateLastUpdateTime()
+{
+    var state = m_InternalState.Value;
+    var networkParams = m_NetworkSettings.GetNetworkConfigParameters();
+
+    long now = networkParams.fixedFrameTimeMS &gt; 0
+        ? LastUpdateTime + networkParams.fixedFrameTimeMS
+        : TimerHelpers.GetCurrentTimestampMS() - state.UpdateTimeAdjustment;
+
+    long frameTime = now - LastUpdateTime;
+    if (networkParams.maxFrameTimeMS &gt; 0 &amp;&amp; frameTime &gt; networkParams.maxFrameTimeMS)
+    {
+        state.UpdateTimeAdjustment += frameTime - networkParams.maxFrameTimeMS;
+        now = LastUpdateTime + networkParams.maxFrameTimeMS;
+    }
+
+    state.LastUpdateTime = now;
+    m_InternalState.Value = state;
+}</code></pre>
+      <p>这段逻辑同时支持两种特殊测试模式与一种保护：</p>
+      <div class="grid cols-3">
+        <div class="card">
+          <span class="card-icon">A</span>
+          <h3>fixedFrameTimeMS &gt; 0</h3>
+          <p>忽略真实时钟，每帧固定推进 <code>fixedFrameTimeMS</code> 毫秒；连接超时、心跳、重传计时因此变得可复现。只适合测试场景。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">B</span>
+          <h3>maxFrameTimeMS &gt; 0</h3>
+          <p>单次更新最多让超时时间前进 <code>maxFrameTimeMS</code>。超出的部分累加到 <code>UpdateTimeAdjustment</code>，在之后的真实时间计算里扣掉，避免一次长卡顿（断点、加载场景）令所有连接瞬间超时。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">C</span>
+          <h3>两者都为 0</h3>
+          <p>默认行为：直接使用 <code>GetCurrentTimestampMS()</code>，不做任何钳制；卡顿多久，连接空闲计时就推进多久。</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时刻</th><th>真实时钟 <code>GetCurrentTimestampMS()</code></th><th><code>UpdateTimeAdjustment</code></th><th>计算出的 <code>LastUpdateTime</code></th><th>本帧推进</th></tr></thead>
+          <tbody>
+            <tr><td>初始</td><td>1000</td><td>0</td><td>1000</td><td>—</td></tr>
+            <tr><td>正常帧</td><td>1050</td><td>0</td><td>1050</td><td>50 ms</td></tr>
+            <tr><td>长卡顿帧（设 <code>maxFrameTimeMS = 200</code>）</td><td>1450</td><td>0</td><td>先算 1450：<code>frameTime = 400 &gt; 200</code>，补偿 += 200，写回 1250</td><td>200 ms</td></tr>
+            <tr><td>下一帧</td><td>1460</td><td>200</td><td><code>1460 - 200 = 1260</code></td><td>10 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>注意 <code>internalUpdate</code> 里会把这个 <code>LastUpdateTime</code> 写给 pipeline 处理器（<code>m_PipelineProcessor.Timestamp = LastUpdateTime</code>），所以连接层、可靠层、模拟器读到的都是同一套（可能被钳制过的）时间。</p>
+
+      <h2 id="internal-update">UpdateJob：先清空事件，再推进内部状态</h2>
+      <pre data-title="Runtime/NetworkDriver.cs L643-684：UpdateJob 与 ClearEventQueue"><code class="language-csharp">[BurstCompile]
+struct UpdateJob : IJob
+{
+    public NetworkDriver driver;
+
+    public void Execute()
+    {
+        driver.ClearEventQueue();
+        driver.InternalUpdate();
+    }
+}
+
+private void ClearEventQueue()
+{
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+    // 对每条非断开连接检查上一帧是否还有未 Pop 的事件；有则 LogError：
+    // "Resetting event queue with pending events (Count=..., ConnectionID=...)"
+    // 同时检查是否有 BeginSend 后没有 EndSend 的线程，报：
+    // "Missing EndSend, calling BeginSend without calling EndSend will result in a memory leak"
+#endif
+    m_EventQueue.Clear();
+    m_DriverReceiver.ClearStream();
+}</code></pre>
+      <pre data-title="Runtime/NetworkDriver.cs L750-780：InternalUpdate"><code class="language-csharp">void InternalUpdate()
+{
+    m_PipelineProcessor.Timestamp = LastUpdateTime;
+
+    m_PipelineProcessor.UpdateReceive(ref this);    // 处理收包方向 Requests.Update 的 stage
+    m_PipelineProcessor.UpdateSend(ToConcurrentSendOnly()); // 处理发包方向 Requests.SendUpdate 的 stage
+
+#if HOSTNAME_RESOLUTION_AVAILABLE
+    // 清理已完成的域名解析请求
+#endif
+
+    // Drop incoming connections if not listening.
+    if (!Listening)
+    {
+        ConnectionId connectionId;
+        while ((connectionId = m_NetworkStack.Connections.AcceptConnection()) != default)
+            Disconnect(new NetworkConnection(connectionId));
+    }
+}</code></pre>
+      <div class="callout warn">
+        <p><strong>两个必须记住的约束：</strong>第一，<code>ClearEventQueue()</code> 在每帧开头无条件清空上一帧的事件队列和接收数据流（<span class="src-ref">NetworkDriverReceiver.cs L45-48</span> 的 <code>m_DataStream.Clear()</code>）。所以 <code>DataStreamReader</code> 只在当前帧有效，<code>ScheduleUpdate</code> 后必须把 <code>PopEvent</code> 返回的所有事件读完。编辑器下未读完会报 <em>“Resetting event queue with pending events…”</em>，发布版则静默丢弃。第二，调用 <code>BeginSend</code> 后必须配对 <code>EndSend</code> 或 <code>AbortSend</code>，否则除内存泄漏外，编辑器下每帧都会报 <em>“Missing EndSend…”</em>。</p>
+      </div>
+      <div class="callout reasoning">
+        <p><strong>为什么 <code>InternalUpdate</code> 在收新包之前运行？</strong>因为 <code>Requests.Update</code> 与 <code>Requests.SendUpdate</code> 是“上一帧交互遗留的后台工作”：例如可靠层上一帧收到的状态需要在下一帧再次驱动 <code>ProcessReceiveStagesFrom</code>（从上次的 stage 继续），发送侧的延迟 ACK 或模拟器里到期的延迟包也需要单独跑一次发送路径。这一步发生在清理事件之后、本次真实收包之前，保证后续新包进入时 pipeline 状态是一致的。</p>
+      </div>
+
+      <h2 id="receive">ScheduleReceive：自底向上逐层调度</h2>
+      <pre data-title="Runtime/NetworkStack.cs L325-345（逐行）"><code class="language-csharp">internal JobHandle ScheduleReceive(ref NetworkDriverReceiver driverReceiver, ref ConnectionList connectionList,
+    ref NetworkEventQueue eventQueue, ref NetworkPipelineProcessor pipelineProcessor,
+    ref NativeHashMap&lt;ConnectionId, ConnectionPayload&gt; connectionPayloads, long time, JobHandle dependency)
+{
+    var jobArguments = new ReceiveJobArguments
+    {
+        ReceiveQueue = driverReceiver.ReceiveQueue,
+        DriverReceiver = driverReceiver,
+        ReceiveResult = driverReceiver.Result,
+        EventQueue = eventQueue,
+        PipelineProcessor = pipelineProcessor,
+        ConnectionPayloads = connectionPayloads,
+        Time = time,
+    };
+
+    var length = m_Layers.Length;
+    for (var i = 0; i &lt; length; ++i)
+        dependency = m_Layers.ElementAt(i).ScheduleReceive(ref jobArguments, dependency);
+
+    return dependency;
+}</code></pre>
+      <p>对于默认 UDP 栈，收包方向的层顺序与各自职责如下（对应栈配置查看器里的底 → 顶）：</p>
+      <ol>
+        <li><strong><code>BottomLayer</code></strong>：<code>ScheduleReceive</code> 直接返回传入的依赖，什么都不做；它在发送方向才负责清空队列（<span class="src-ref">BottomLayer.cs L17-35</span>）。</li>
+        <li><strong><code>NetworkInterfaceLayer&lt;UDPNetworkInterface&gt;</code></strong>：把调度转交给 <code>UDPNetworkInterface.ScheduleReceive</code>，由后者用 Baselib 批量接收数据报、解码并放进本次的 <code>ReceiveQueue</code>（详见 4.3 节）。</li>
+        <li><strong><code>AnalyticsLayer</code></strong>：读取 <code>ReceiveQueue</code> 的包数与每包长度，更新接收统计与带宽采样（<span class="src-ref">AnalyticsLayer.cs L94-103</span>）。</li>
+        <li><strong><code>SimpleConnectionLayer</code></strong>：处理握手、心跳、MTU 探测等连接层消息类型，并在连接队列里生成“已建立连接 / 断开原因 / accept payload”等待处理的数据。</li>
+        <li><strong><code>TopLayer</code></strong>：<code>ScheduleReceive</code> 调度 <code>CompleteReceiveJob</code>，把队列中的包分发给事件队列或 pipeline，并清空接收队列（<span class="src-ref">TopLayer.cs L24-34</span>）。</li>
+      </ol>
+
+      <h2 id="top-layer">TopLayer.CompleteReceiveJob：pipelineId 分流与事件生成</h2>
+      <pre data-title="Runtime/Layers/TopLayer.cs L47-109（核心摘录）"><code class="language-csharp">public void Execute()
+{
+    GenerateConnectionEvents();
+
+    // 为本帧完成握手的连接初始化所有 pipeline 状态
+    var incomingConnections = Connections.QueryIncomingConnections(Allocator.Temp);
+    for (int i = 0; i &lt; incomingConnections.Length; i++)
+    {
+        var connection = incomingConnections[i];
+        PipelineProcessor.InitializeConnection(new NetworkConnection(connection));
+    }
+
+    var count = Receiver.ReceiveQueue.Count;
+    for (int i = 0; i &lt; count; i++)
+    {
+        var packetProcessor = Receiver.ReceiveQueue[i];
+        if (packetProcessor.Length &lt;= 0) continue;
+        AppendToStream(ref packetProcessor);
+    }
+
+    if (Receiver.ReceiveQueue.Count == Receiver.ReceiveQueue.Capacity)
+        Debug.LogWarning($"Receive queue is full, some packets could be dropped, consider increase its size ({Receiver.ReceiveQueue.Capacity}).");
+
+    Receiver.ReceiveQueue.Clear();
+    GenerateDisconnectionEvents();
+}
+
+private unsafe void AppendToStream(ref PacketProcessor packetProcessor)
+{
+    // 连接为 default 的包直接丢弃；下面按首字节分流
+    var pipelineId = packetProcessor.RemoveFromPayloadStart&lt;byte&gt;();
+
+    if (pipelineId &gt; 0)
+    {
+        var connection = new NetworkConnection(packetProcessor.ConnectionRef);
+        var packetPtr = (byte*)packetProcessor.GetUnsafePayloadPtr() + packetProcessor.Offset;
+        PipelineProcessor.Receive(pipelineId, ref Receiver, ref EventQueue, ref connection,
+            packetPtr, packetProcessor.Length);
+    }
+    else
+    {
+        var offset = Receiver.AppendToStream(ref packetProcessor);
+        EventQueue.PushEvent(new NetworkEvent
+        {
+            pipelineId = (short)pipelineId,
+            connectionId = packetProcessor.ConnectionRef.Id,
+            type = NetworkEvent.Type.Data,
+            offset = offset,
+            size = packetProcessor.Length
+        });
+    }
+}</code></pre>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">0</span>
+          <h3><code>pipelineId == 0</code>：直达事件队列</h3>
+          <p>首字节为 0 表示 <code>NetworkPipeline.Null</code> 路径。剩余 payload 被复制进驱动接收器的 <code>m_DataStream</code>，随后压入一条 <code>NetworkEvent.Type.Data</code>，<code>offset/size</code> 指向数据流切片。接收端 <code>PopEvent</code> 返回的 <code>NetworkPipeline</code> 即 Id 0。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">N</span>
+          <h3><code>pipelineId &gt; 0</code>：进入 PipelineProcessor</h3>
+          <p>首字节是创建 pipeline 时分配的 1-based 编号。数据被交给 <code>PipelineProcessor.Receive</code>：先校验 <code>1 &lt;= id &lt;= m_Pipelines.Length</code>（否则报错丢弃），再从最后一个 stage 逆序跑回第 0 个；只有成功交付的包才会由 stage 调用 <code>receiver.PushDataEvent</code> 写入事件队列并附带真实的 <code>pipelineId</code>。</p>
+        </div>
+      </div>
+      <p>事件生成还有三处值得对照源码：</p>
+      <ul>
+        <li><strong>Connect 事件可能带 payload：</strong><code>GenerateConnectionEvents</code> 调用 <code>TryGetNextFinishedConnection</code>，如果 <code>ConnectionPayloads</code> 里存有 accept 负载，就把它追加进数据流并把 <code>offset/size</code> 写进 <code>NetworkEvent.Type.Connect</code> 事件（<span class="src-ref">TopLayer.cs L111-136</span>）。这就是 <code>PopEvent</code> 文档里说 Connect 事件也可读数据的原因。</li>
+        <li><strong>本地主动断开不产生远端通知事件：</strong><code>GenerateDisconnectionEvents</code> 跳过 <code>DisconnectReason.Default</code> 的原因（表示本端发起），其余原因会向数据流追加 1 字节原因码并压入 <code>Disconnect</code> 事件，<code>size = 1</code>，所以读取 Disconnect 事件可拿到 <code>Error.DisconnectReason</code> 字节（<span class="src-ref">TopLayer.cs L138-158</span>；<span class="src-ref">NetworkDriver.cs L1560-1572</span> 的注释）。</li>
+        <li><strong>接收队列满的警告：</strong>清空队列前若 <code>Count == Capacity</code>，会输出 <em>“Receive queue is full, some packets could be dropped…”</em>。容量由 <code>NetworkConfigParameter.receiveQueueCapacity</code>（默认 512）控制，所有连接共享。</li>
+      </ul>
+
+      <h2 id="send">ScheduleSend：先 FlushPackets，再自顶向下</h2>
+      <pre data-title="Runtime/NetworkStack.cs L347-364（逐行）"><code class="language-csharp">internal JobHandle ScheduleSend(ref NetworkDriverSender driverSender, long time, JobHandle dependency)
+{
+    var jobArguments = new SendJobArguments
+    {
+        SendQueue = driverSender.SendQueue,
+        Time = time,
+    };
+
+    dependency = driverSender.FlushPackets(dependency);
+
+    for (var i = m_Layers.Length - 1; i &gt;= 0; --i)
+    {
+        jobArguments.SendQueue.SetDefaultDataOffset(m_AccumulatedPacketPadding[i]);
+        dependency = m_Layers.ElementAt(i).ScheduleSend(ref jobArguments, dependency);
+    }
+
+    return dependency;
+}</code></pre>
+      <p>这里有两个容易忽略的机制：</p>
+      <div class="grid cols-2">
+        <div class="card">
+          <span class="card-icon">F</span>
+          <h3>FlushPackets：从线程安全暂存到 SendQueue</h3>
+          <p>主线程或并发 Job 调用 <code>EndSend</code> 时，实际是把槽位下标写进线程安全的 <code>NativeQueue&lt;int&gt; m_PendingSendQueue</code>（<span class="src-ref">NetworkDriverSender.cs L111-138</span>）。<code>FlushPackets</code> 调度一个很小的 <code>DequeuePacketsJob</code>（L33-57），把暂存队列里的槽位逐个 <code>EnqueuePacket</code> 到正式的 <code>PacketsQueue SendQueue</code>。所以 <code>ScheduleSend</code> 的第一件事不是跑层，而是先把待发包搬进正式队列。</p>
+        </div>
+        <div class="card">
+          <span class="card-icon">O</span>
+          <h3>SetDefaultDataOffset：给下层预留头部空间</h3>
+          <p>每层调度前用该层对应的累计 padding 设置发送队列的默认 <code>DataOffset</code>。下层在写入自己的头部时可以把 Payload 起始位置继续前移或利用预留区，而不是每次搬移整个 payload。栈初始化时每层会累加自己需要的头部与对齐 padding（<span class="src-ref">NetworkStack.cs</span> 初始化逻辑）。</p>
+        </div>
+      </div>
+      <p>发送方向逐层职责（与收包方向相反，从栈顶到栈底）：</p>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row"><span class="l-idx">N-1</span><span class="l-name">TopLayer · ScheduleSend</span><span class="l-tag">直接返回 dependency，不做修改</span></div>
+          <div class="layer-row"><span class="l-idx">N-2</span><span class="l-name">SimpleConnectionLayer</span><span class="l-tag">加连接头部 / 消息类型 / 令牌，处理握手与心跳发送</span></div>
+          <div class="layer-row"><span class="l-idx">N-3</span><span class="l-name">AnalyticsLayer</span><span class="l-tag">统计发出队列的包数与字节数</span></div>
+          <div class="layer-row"><span class="l-idx">N-4</span><span class="l-name">NetworkInterfaceLayer&lt;UDPNetworkInterface&gt;</span><span class="l-tag">FlushSendJob：构造发送请求交 Baselib，再回收已完成槽位</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">0</span><span class="l-name">BottomLayer · ClearJob</span><span class="l-tag">清空 SendQueue，释放本帧已发送完的槽位</span></div>
+        </div>
+        <div class="diagram-caption">图 4-2　默认 UDP 栈发送方向的执行顺序（索引从高到低）。每层都在前一层返回的 JobHandle 上继续调度，因此实际上是一条串行依赖链。</div>
+      </div>
+      <p>注意：带 pipeline 的包并不是在 <code>ScheduleSend</code> 里才跑 stage 的。应用调用 <code>EndSend(writer)</code> 时，如果 <code>pipeline.Id &gt; 0</code>，<code>EndSend</code> 已经调用 <code>m_PipelineProcessor.Send(...)</code> 让 stage 链把头部和变换写到发送缓冲上；若写不下或暂时被队列状态阻塞，stage 可以通过函数指针返回错误或置 <code>Requests.Update</code> / <code>SendUpdate</code>，后续由 <code>InternalUpdate</code> 的 <code>UpdateSend</code> 续跑。没有 pipeline 时，<code>EndSend</code> 做的是 <code>CompleteSend</code> 加 <code>PrependPipelineByte(..., (byte)0)</code>，即那个决定 TopLayer 分流去向的首字节 0（<span class="src-ref">NetworkDriver.cs L191-218、L281-285</span>）。</p>
+
+      <h2 id="consume">事件消费与每帧骨架</h2>
+      <pre data-title="典型的每帧主循环（示意）"><code class="language-csharp">void Update()
+{
+    // 1) 调度并等待本帧所有收发 Job 完成（也可把 handle 交给后续 Job 依赖）
+    m_Driver.ScheduleUpdate().Complete();
+
+    // 2) 先 Accept（服务器），再读事件，避免数据事件被 PopEvent 丢弃
+    NetworkConnection c;
+    while ((c = m_Driver.Accept()) != default)
+        m_Connections.Add(c);
+
+    // 3) 把本帧事件全部读完；DataStreamReader 只在本帧有效
+    for (int i = 0; i < m_Connections.Length; i++)
+    {
+        NetworkConnection conn = m_Connections[i];
+        NetworkEvent.Type evt;
+        while ((evt = conn.PopEvent(m_Driver, out var reader, out var pipe)) != NetworkEvent.Type.Empty)
+        {
+            switch (evt)
+            {
+                case NetworkEvent.Type.Data:
+                    // reader 读取本帧 payload；pipe 表示该数据使用的 pipeline
+                    break;
+                case NetworkEvent.Type.Disconnect:
+                    // 若 size &gt; 0，可读取 1 字节 Error.DisconnectReason
+                    m_Connections[i] = default;
+                    break;
+            }
+        }
+    }
+
+    // 4) 在下一帧 ScheduleUpdate 之前发起新的发送
+    // m_Driver.BeginSend(conn, out var writer); writer.WriteInt(42); m_Driver.EndSend(writer);
+}</code></pre>
+      <div class="callout danger">
+        <p><strong>不要把 <code>DataStreamReader</code> 缓存到下一帧：</strong>它内部只是指向 <code>NetworkDriverReceiver.m_DataStream</code> 的切片。下一次 <code>ScheduleUpdate</code> 的 <code>UpdateJob</code> 会执行 <code>ClearEventQueue()</code> 清空数据流并重新写入；旧 reader 此时指向的是新数据甚至越界偏移。需要保留数据就在本帧内复制到自己的数组或结构体。<code>PopEvent</code> 对已过期或被拒绝的连接会返回 <code>Empty</code>；服务器在 <code>PopEvent</code> 全局队列时若尚未 <code>Accept</code>，未接受连接的 Data 事件会被丢弃并输出警告（<span class="src-ref">NetworkDriver.cs L1580-1600 附近</span>），所以推荐先 <code>Accept</code> 再按连接 <code>PopEventForConnection</code>。</p>
+      </div>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>4.1 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>已绑定驱动调用 <code>ScheduleUpdate</code> 后，Job 链的先后顺序是？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>ScheduleSend → ScheduleReceive → UpdateJob</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>ScheduleReceive → ScheduleSend → UpdateJob</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span>（同步 UpdateLastUpdateTime）→ UpdateJob → ScheduleReceive → ScheduleSend</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>三组 Job 并行调度，互不依赖</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ScheduleUpdate</code> 先同步调 <code>UpdateLastUpdateTime()</code>，然后以 <code>handle = updateJob.Schedule(dependency)</code> 为起点，依次把 <code>ScheduleReceive</code> 与 <code>ScheduleSend</code> 的返回值接成依赖链。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span><code>TopLayer.CompleteReceiveJob</code> 如何判断一个收到的包是普通数据还是 pipeline 数据？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>读取 payload 首字节 <code>pipelineId</code>：0 直接写 Data 事件，大于 0 交 <code>PipelineProcessor.Receive</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>检查 <code>NetworkEvent.Type</code> 枚举中的 Pipeline 标志位</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>按包长度是否超过 1400 字节判断</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>查询 <code>NetworkSettings</code> 中是否注册过 stage</button>
+          </div>
+          <div class="quiz-explain" hidden><code>AppendToStream</code> 先执行 <code>var pipelineId = packetProcessor.RemoveFromPayloadStart&lt;byte&gt;()</code>；分支判断 <code>pipelineId &gt; 0</code> 时调用 <code>PipelineProcessor.Receive(...)</code>，否则 <code>AppendToStream</code> 写入数据流并压入普通 Data 事件。<code>NetworkPipeline.Null</code> 的 Id 为 0。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>设置 <code>maxFrameTimeMS = 200</code> 后，一次更新期间真实时钟前进了 400ms，本帧的 <code>LastUpdateTime</code> 如何推进？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>推进 400ms，并打印一条超时警告</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>只推进 200ms，超出部分记入 <code>UpdateTimeAdjustment</code>，之后从真实时钟里扣回</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>不推进，直接丢弃本帧</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>固定推进 200ms 且不记录任何补偿</button>
+          </div>
+          <div class="quiz-explain" hidden><code>frameTime &gt; maxFrameTimeMS</code> 时执行 <code>state.UpdateTimeAdjustment += frameTime - maxFrameTimeMS; now = LastUpdateTime + maxFrameTimeMS;</code>，下一次用真实时钟计算 now 时再减去累计补偿。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>关于 <code>ScheduleSend</code> 和 <code>ScheduleReceive</code>，哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>收包自顶向下逐层调用，发包自底向上逐层调用</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>收包按层索引递增（自底向上），发包先 <code>FlushPackets</code> 再按层索引递减（自顶向下）</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>发包时先执行各层，最后才由 <code>FlushPackets</code> 把包移入队列</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>两层之间并行执行，因此顺序无关紧要</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ScheduleReceive</code> 用 <code>for (i = 0; i &lt; length; ++i)</code>；<code>ScheduleSend</code> 先 <code>FlushPackets</code>，再用 <code>for (i = length - 1; i &gt;= 0; --i)</code> 并在每层前 <code>SetDefaultDataOffset</code>。每层返回的 JobHandle 都作为下一层的依赖，所以是严格串行链。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch3-params.html"><span class="pg-dir">← 上一节</span><span class="pg-title">3.3 NetworkSettings 与参数</span></a>
+      <a class="next" href="ch4-reliable.html"><span class="pg-dir">下一节 →</span><span class="pg-title">4.2 ReliableSequenced 协议实现</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

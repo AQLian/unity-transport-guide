@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.1 连接与端点数据结构 · Unity Transport 2.7.5 源码研读</title>
+<meta name="description" content="解析 ConnectionId、ConnectionToken、NetworkConnection、ConnectionList 槽位复用与 ConnectionDataMap 版本隔离，以及 NetworkEndpoint 的 64 字节布局。附连接槽位复用交互实验。">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="ch3-data">
+<a class="skip-link" href="#main">跳到正文</a>
+<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" type="button" aria-label="打开章节导航" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <a class="brand" href="index.html" aria-label="Unity Transport 源码研读首页">
+    <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="4" rx="1.4" fill="#a78bfa"/><rect x="4" y="10" width="16" height="4" rx="1.4" fill="#38bdf8"/><rect x="4" y="16" width="16" height="4" rx="1.4" fill="#4fd1c5"/></svg></span>
+    <span class="brand-text">Unity Transport 源码研读<small>UDP → 内存 → 协议 → 扩展</small></span>
+  </a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索章节，按 / 聚焦" aria-label="搜索章节" autocomplete="off">
+    <span class="search-count" id="searchCount"></span>
+    <span class="search-kbd">/</span>
+  </div>
+  <nav class="topbar-links" aria-label="站点链接">
+    <a class="top-link hide-sm" href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">仓库 ↗</a>
+    <a class="top-link primary" href="https://aqlian.github.io/unity-transport-guide/" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span>线上站点</span></a>
+  </nav>
+</header>
+<div class="drawer-overlay" id="drawerOverlay"></div>
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="站点导航"></aside>
+  <main class="content" id="main">
+    <div class="content-inner">
+      <nav class="breadcrumbs" aria-label="面包屑"><a href="index.html">首页</a><span class="sep">/</span><a href="index.html#site-map">第 3 章 · 数据结构与内存</a><span class="sep">/</span><span class="current">3.1 连接与端点数据结构</span></nav>
+      <div class="page-kicker">第 3 章 · 数据结构</div>
+      <h1>连接是带版本的槽位句柄，端点是 64 字节的值类型</h1>
+      <p class="lead">Unity Transport 的连接不是对象引用，而是 <code>ConnectionId { Id, Version }</code>：槽位可复用，版本号让旧句柄自动失效。真正定位一条逻辑连接还要靠 8 字节 <code>ConnectionToken</code>；而远端地址与端口则压进 <code>NetworkEndpoint</code> 的 64 字节无托管存储里，方便 Burst 与 Job 直接读写。</p>
+      <div class="page-meta">
+        <span class="meta-pill accent">3.1 / 5.1 内容页</span>
+        <span class="meta-pill">ConnectionId</span>
+        <span class="meta-pill">ConnectionToken</span>
+        <span class="meta-pill">NetworkEndpoint</span>
+        <span class="meta-pill mono">~13 min</span>
+      </div>
+
+      <div class="callout conclusion">
+        <p><strong>先给结论：</strong><code>ConnectionId</code> 由槽位下标 <code>Id</code> 与版本 <code>Version</code> 组成，<code>Version == 0</code> 表示未创建；<code>ConnectionList.GetNewConnection</code> 优先复用状态为 <code>Disconnected</code> 的槽位并执行 <code>Version++</code>，所以旧连接句柄即使还留在你的数组里，也查不到新连接的数据。<code>NetworkConnection</code> 在版本字段的高 8 位额外嵌入驱动 ID（多驱动 / <code>MultiNetworkDriver</code> 用），对应用只暴露低 24 位 <code>Version</code>。<code>ConnectionToken</code> 是 8 字节无托管令牌，用于 UDP 数据报的解复用与握手验证。<code>NetworkEndpoint</code> 是 64 字节（非 WebGL）的顺序布局结构，地址字节占 0–59，地址族在第 60 字节，端口由 Baselib 地址字段的 <code>port0/port1</code> 表示。</p>
+      </div>
+
+      <h2 id="demo-slot">动手实验：连接槽位复用</h2>
+      <p>初始有 A、B 两条活动连接占用槽位 0 和 1，版本都是 1。先断开 A，再连接 C，观察 C 如何复用槽位 0 且版本升为 2；随后尝试用旧的 A 句柄发送，或断开 C 后再用旧 C 句柄发送，看 <code>ConnectionDataMap</code> 与驱动校验如何拒绝它。</p>
+      <div class="demo" data-demo="slot-reuse"></div>
+      <p class="demo-note">实验对应 <span class="src-ref">Runtime/ConnectionList.cs L206-224</span> 的槽位复用逻辑与 <span class="src-ref">Runtime/ConnectionDataMap.cs L38-71</span> 的版本索引器。日志中的 <code>[id0,v1]</code> 即 <code>NetworkConnection.ToString()</code> 的格式（<span class="src-ref">Runtime/NetworkConnection.cs L262-268</span>）。</p>
+
+      <h2 id="connection-id">ConnectionId：为什么连接需要版本号</h2>
+      <p>服务器通常会维护一个 <code>NativeList&lt;NetworkConnection&gt;</code> 或字典保存活动连接。如果连接标识只是数组下标，那么“A 断开后 C 复用了下标 0”时，某段旧逻辑若还拿着 A 的句柄，就会把数据或断开操作错误地作用到 C 身上。这类 bug 在网络代码里很难复现，因为取决于连接建立与断开的时序。</p>
+      <pre data-title="Runtime/ConnectionId.cs L5-28（节选）"><code class="language-csharp">internal struct ConnectionId : IEquatable&lt;ConnectionId&gt;
+{
+    public int Id;
+    public int Version;
+
+    internal static ConnectionId Invalid { get; } = new ConnectionId(-1, 1);
+    public bool IsCreated =&gt; Version &gt; 0;
+
+    public static bool operator ==(ConnectionId lhs, ConnectionId rhs)
+    {
+        return lhs.Id == rhs.Id &amp;&amp; lhs.Version == rhs.Version;
+    }
+    // != 只要 Id 或 Version 有一个不同就为 true
+}</code></pre>
+      <p>相等性同时比较两个字段，所以 <code>[id0,v1]</code> 与 <code>[id0,v2]</code> 是两个完全不同的句柄。<code>GetHashCode</code> 也由两者组合，因此把 <code>ConnectionId</code> 当 <code>NativeHashMap</code> 的键不会发生“复用槽位撞旧键”的问题。</p>
+      <div class="callout reasoning">
+        <p><strong>源码证据 · 复用发生在哪：</strong><code>ConnectionList.GetNewConnection</code>（<span class="src-ref">Runtime/ConnectionList.cs L206-224</span>）先线性扫描现有槽位，找到第一个 <code>connectionData.State == NetworkConnection.State.Disconnected</code> 的槽位，取出当前 <code>connectionId</code>，执行 <code>connectionId.Version++</code>，调用 <code>m_Connections.ClearData(ref connectionId)</code> 重置负载数据，然后返回。若没有空槽，才返回 <code>new ConnectionId { Id = m_Connections.Length, Version = 1 }</code>。因此版本号只增不减，刚创建的新槽位版本为 1。</p>
+        <p><strong>为什么可以“直接 Version++”：</strong><code>ConnectionDataMap&lt;T&gt;</code> 的 setter 在 <code>slot.Version &gt; connection.Version</code> 时会抛 <code>ArgumentOutOfRangeException("The provided connection is not valid")</code>（<span class="src-ref">Runtime/ConnectionDataMap.cs L57-71</span>），阻止旧版本句柄把新槽位改回去。而 getter 在版本不匹配时返回 <code>m_DefaultData.Value</code> 而不是报错，便于热路径查询。</p>
+      </div>
+
+      <h2 id="connection-map">ConnectionDataMap：版本隔离的实际效果</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>操作</th><th>句柄版本与槽位版本关系</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr><td>读取 <code>map[conn]</code></td><td>槽位版本 != 句柄版本（或下标越界/负数）</td><td>返回构造时传入的默认数据 <code>m_DefaultData</code>，不抛异常（<span class="src-ref">ConnectionDataMap.cs L38-51</span>）</td></tr>
+            <tr><td>读取 <code>map[conn]</code></td><td>版本一致</td><td>返回该槽位 <code>Value</code></td></tr>
+            <tr><td>写入 <code>map[conn] = value</code></td><td>槽位版本 &gt; 句柄版本（旧句柄）</td><td>开启 Collections Checks 时抛 <code>ArgumentOutOfRangeException</code>；否则 LogError 并忽略写入</td></tr>
+            <tr><td>写入 <code>map[conn] = value</code></td><td>槽位版本 &lt;= 句柄版本</td><td>更新 <code>slot.Version</code> 与 <code>slot.Value</code>；若下标超过当前长度会先扩容</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Getter 返回默认值这一设计解释了为什么许多驱动方法在查到默认连接状态后会返回 <code>NetworkStateMismatch</code> / <code>NetworkIdMismatch</code> 一类错误码，而不是崩溃。比如对一条已经断开且槽位被复用的旧连接调用发送，驱动内部的连接状态查询拿到默认状态（<code>Disconnected</code>）后拒绝发送。</p>
+
+      <h2 id="network-connection">NetworkConnection：句柄里还打包了驱动 ID</h2>
+      <p><code>NetworkConnection</code> 是公开给应用保存的连接句柄。它内部只有一个 <code>ConnectionId</code> 字段，但高位藏了额外信息：</p>
+      <pre data-title="Runtime/NetworkConnection.cs L122-127、L216-224、L280-286（节选）"><code class="language-csharp">public struct NetworkConnection : IEquatable&lt;NetworkConnection&gt;
+{
+    // 注意：这里还嵌入了 driver ID 到版本字段的最高字节
+    private ConnectionId m_ConnectionId;
+
+    internal ConnectionId ConnectionId =&gt; new ConnectionId { Id = InternalId, Version = Version };
+
+    public bool IsCreated =&gt; m_ConnectionId.Version != 0;
+
+    internal int InternalId =&gt; m_ConnectionId.Id;
+
+    // 去掉版本字段最高字节中的 driver ID 后，对应用暴露的版本号
+    internal int Version =&gt; m_ConnectionId.Version &amp; 0x00FFFFFF;
+}</code></pre>
+      <ul>
+        <li><code>default(NetworkConnection)</code> 的 <code>Version == 0</code>，<code>IsCreated</code> 为 false，是“无效句柄”。<code>Connect</code> / <code>Accept</code> 返回默认值时通常表示创建失败或无新连接。</li>
+        <li><code>ToString()</code> 输出形如 <code>NetworkConnection[id0,v2]</code>，正是实验日志里的格式，方便观察版本；<code>FixedString</code> 版本用于 Burst 代码。</li>
+        <li>驱动 ID 放在版本高 8 位，让 <code>MultiNetworkDriver</code> 能把来自不同底层驱动的连接句柄放进同一个列表并路由；普通应用比较或打印使用公开版本即可。</li>
+      </ul>
+
+      <h2 id="connection-token">ConnectionToken：8 字节令牌与 UDP 解复用</h2>
+      <p>UDP 层只知道“这个数据报来自哪个 <code>IP:Port</code>”，但源端口可能因 NAT 超时、进程重启或端口复用而改变；反过来，同一端口也可能同时谈着多条逻辑连接（尤其在服务器上）。连接层需要在每个数据报里携带稳定的连接标识，这就是 <code>ConnectionToken</code>。</p>
+      <pre data-title="Runtime/ConnectionToken.cs L7-12（节选）"><code class="language-csharp">[StructLayout(LayoutKind.Explicit)]
+internal unsafe struct ConnectionToken : IEquatable&lt;ConnectionToken&gt;, IComparable&lt;ConnectionToken&gt;
+{
+    public const int k_Length = 8;
+    [FieldOffset(0)] public fixed byte Value[k_Length];
+    [FieldOffset(0)] private long m_ValueLongWorkaround;
+}</code></pre>
+      <p>它的字段偏移都是 0：既能按 8 个字节逐字节比较（<code>UnsafeUtility.MemCmp</code>），也能当 <code>long</code> 处理，适合放进无托管结构、做哈希与握手校验。连接层发送的头里固定包含 1 字节消息类型与 8 字节令牌：</p>
+      <pre data-title="Runtime/Layers/SimpleConnectionLayer.cs L13-17"><code class="language-csharp">internal const byte k_ProtocolVersion = 1;
+internal const int k_HeaderSize = 1 + ConnectionToken.k_Length;        // 9 字节
+internal const int k_HandshakeSize = 4 + k_HeaderSize;                 // 13 字节
+internal const uint k_ProtocolSignatureAndVersion =
+    0x00505455 | (k_ProtocolVersion &lt;&lt; 24);                            // 魔数 + 版本
+private const int k_DeferredSendsQueueSize = 64;</code></pre>
+      <p>握手包在 9 字节常规头之外还有 4 字节的协议签名与版本（<code>k_HandshakeSize = 13</code>），双方借此确认对端说的是同版本 UTP 协议且令牌一致。<code>ConnectionToken.ToString()</code> 输出 <code>0x...</code> 的 16 位十六进制，便于日志定位具体连接。</p>
+
+      <h2 id="endpoint">NetworkEndpoint：把 IP、端口、地址族塞进 64 字节</h2>
+      <p><code>NetworkEndpoint</code> 必须能在 Job 与 Burst 代码里自由拷贝，因此不能持有 <code>string</code> 或托管对象。它的布局把 IPv4 / IPv6 / 自定义地址统一放进一个固定容器：</p>
+      <div class="diagram">
+        <div class="layer-stack">
+          <div class="layer-row"><span class="l-idx">0–59</span><span class="l-name">m_RawAddressContainer · FixedList64Bytes&lt;byte&gt; 的前 60 字节</span><span class="l-tag">IPv4 用 4B · IPv6 用 16B · Custom 最多 60B</span></div>
+          <div class="layer-row direction-bottom"><span class="l-idx">60</span><span class="l-name">Family</span><span class="l-tag">NetworkFamily 枚举写入偏移 k_FamilyOffset = 60</span></div>
+          <div class="layer-row optional"><span class="l-idx">61–63</span><span class="l-name">保留</span><span class="l-tag">对齐到 64 字节</span></div>
+        </div>
+        <div class="diagram-caption">图 3-1　<code>NetworkEndpoint</code> 的 64 字节布局（<span class="src-ref">Runtime/NetworkEndpoint.cs L69-107、L143-155</span>）。WebGL 非 Editor 构建额外包含一个 <code>FixedString512Bytes</code>，用于浏览器地址字符串。</div>
+      </div>
+      <ul>
+        <li><strong><code>Family</code> setter 会同步 Baselib 地址结构：</strong>写入第 60 字节后，若为 IPv4/IPv6 还会写 <code>BaselibAddressPtr-&gt;family</code>。因此直接改裸内存时要通过 <code>Family</code> 属性维持这个不变量。</li>
+        <li><strong><code>Length</code> 是地址字节数而非结构体大小：</strong>IPv4 返回 4，IPv6 返回 16，Custom 返回 60，Invalid 返回 0（<span class="src-ref">NetworkEndpoint.cs L166-182</span>）。</li>
+        <li><strong><code>Port</code> 在网络字节序字段上组合：</strong><code>get =&gt; (ushort)(port1 | (port0 &lt;&lt; 8))</code>，setter 反向拆分；旧的 <code>RawPort</code> 暴露未转换的网络字节序并已标记 <code>[Obsolete]</code>（L186-211）。</li>
+        <li><strong>常用预设：</strong><code>AnyIpv4</code> / <code>AnyIpv6</code>（全 0 地址，服务器绑定）、<code>LoopbackIpv4</code> / <code>LoopbackIpv6</code>（回环地址）；用 <code>WithPort(port)</code> 返回带目标端口的新副本（L214-282）。</li>
+      </ul>
+      <div class="callout warn">
+        <p><strong>不要依赖 <code>sizeof(NetworkEndpoint) == 64</code> 在所有平台都成立：</strong>WebGL 非 Editor 构建为了保存域名字符串会多一个 <code>FixedString512Bytes</code> 字段（<span class="src-ref">NetworkEndpoint.cs L98-107</span>）。Packet 缓冲布局计算的是运行时 <code>UnsafeUtility.SizeOf&lt;NetworkEndpoint&gt;()</code>，所以平台相关代码要按实际大小计算，而不是手写 64。</p>
+      </div>
+
+      <h2 id="code">练习：保存连接与校验失效句柄</h2>
+      <pre data-title="在业务层维护连接列表（避免旧句柄复用）"><code class="language-csharp">using Unity.Collections;
+using Unity.Networking.Transport;
+
+// 服务器：每帧清理失效连接并接受新连接
+void UpdateServer(ref NetworkDriver driver, NativeList&lt;NetworkConnection&gt; conns)
+{
+    driver.ScheduleUpdate().Complete();
+
+    for (int i = 0; i &lt; conns.Length; i++)
+    {
+        // IsCreated 为 false 的句柄是已断开或从未创建
+        if (!conns[i].IsCreated)
+        {
+            conns.RemoveAtSwapBack(i);
+            i--;
+        }
+    }
+
+    NetworkConnection c;
+    while ((c = driver.Accept()) != default)
+    {
+        conns.Add(c);   // 保存完整的 NetworkConnection（Id + Version + driver id）
+    }
+}
+
+// 对“可能已经过期”的连接发送前先检查状态
+NetworkConnection.State state = driver.GetConnectionState(conn);
+if (state != NetworkConnection.State.Connected)
+{
+    // 旧句柄或已进入 Disconnecting/Disconnected，不要继续发送
+    return;
+}</code></pre>
+      <p>应用层通常无需自己构造 <code>ConnectionId</code>；保存 <code>NetworkConnection</code> 原样、不要只保存 <code>Id</code> 或下标，就能享受版本隔离。若自己写连接槽表（例如 ECS 组件里的连接映射），请同时保存版本并按 <code>(Id, Version)</code> 比较，否则会重现“旧句柄命中新连接”的 bug。</p>
+
+      <h2 id="quiz">随堂自测</h2>
+      <div class="quiz" data-quiz>
+        <div class="quiz-head"><h3>3.1 小测 · 4 题</h3><span class="quiz-score">0 / 4 正确</span></div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q1</span>槽位 0 上的连接 A（Version=1）断开后，新连接 C 复用了槽位 0。C 的 Version 是多少？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>1，版本号只在驱动重启时改变</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>2，复用槽位时执行 <code>connectionId.Version++</code></button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>0，表示已创建</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>随机值</button>
+          </div>
+          <div class="quiz-explain" hidden><code>GetNewConnection</code> 扫描到 <code>Disconnected</code> 槽位后先取出原 <code>ConnectionId</code>，再执行 <code>Version++</code>，所以槽位 0 会从版本 1 变为版本 2。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q2</span>用旧句柄 <code>[id0,v1]</code> 去读槽位当前已是 v2 的 <code>ConnectionDataMap</code>，会发生什么？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>读到 v2 的数据</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">B</span>getter 版本不匹配，返回默认数据</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>立刻崩溃</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>版本不匹配时会自动把版本写回 1</button>
+          </div>
+          <div class="quiz-explain" hidden>Getter 检查 <code>slot.Version != connection.Version</code> 时返回 <code>m_DefaultData.Value</code>；只有 setter 在槽位版本更大时才会报错拒绝写入。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q3</span>关于 <code>ConnectionToken</code>，哪项正确？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">A</span>它是 8 字节无托管令牌，连接层头部包含 1 字节消息类型 + 8 字节令牌</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>它就是 <code>ConnectionId.Id</code> 的另一个名字</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">C</span>它是 16 字节的 IPv6 地址</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>它只存在于 TCP 接口</button>
+          </div>
+          <div class="quiz-explain" hidden><code>ConnectionToken.k_Length = 8</code>，显式布局让 8 字节数组与 long 重叠；<code>SimpleConnectionLayer.k_HeaderSize = 1 + 8 = 9</code>，握手尺寸为 13。</div>
+        </div>
+        <div class="quiz-item">
+          <p class="quiz-q"><span class="q-num">Q4</span>非 WebGL 平台下，<code>NetworkEndpoint</code> 的地址族标志位于哪个字节？</p>
+          <div class="quiz-options">
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">A</span>第 0 字节</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">B</span>第 15 字节</button>
+            <button type="button" class="quiz-opt" data-correct="true"><span class="opt-key">C</span>第 60 字节（<code>k_FamilyOffset = 60</code>）</button>
+            <button type="button" class="quiz-opt" data-correct="false"><span class="opt-key">D</span>没有固定偏移，由运行时决定</button>
+          </div>
+          <div class="quiz-explain" hidden><code>NetworkEndpoint</code> 把 0–59 字节用于原始地址容器，<code>k_FamilyOffset = 60</code>，总大小 64 字节；WebGL 非 Editor 构建额外带 <code>FixedString512Bytes</code>。</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="pager" aria-label="章节翻页">
+      <a class="prev" href="ch2-pipelines.html"><span class="pg-dir">← 上一节</span><span class="pg-title">2.2 Pipeline 流水线体系</span></a>
+      <a class="next" href="ch3-queues.html"><span class="pg-dir">下一节 →</span><span class="pg-title">3.2 PacketsQueue 与内存布局</span></a>
+    </nav>
+    <footer class="footer">
+      <span>基线：Unity Transport 2.7.5 · Unity 2022.3 · 源码行号以该版本为准</span>
+      <span><a href="https://github.com/AQLian/unity-transport-guide" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://aqlian.github.io/unity-transport-guide/">在线站点</a></span>
+    </footer>
+  </main>
+  <aside class="toc" aria-label="本页目录">
+    <div class="toc-title">本页目录</div>
+    <ul class="toc-list" id="tocList"></ul>
+  </aside>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>
